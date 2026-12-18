@@ -105,7 +105,7 @@ jobs:
         run: npm ci
 
       - name: Build and draft release
-        uses: tauri-apps/tauri-action@84b9d35b5fc461e45415bdb6144030364f7ebc5 # v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           # 无签名密钥（updater 已移除）：仅产出 NSIS 安装包并创建草稿 Release
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
