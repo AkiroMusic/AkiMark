@@ -5,6 +5,108 @@ All notable changes to AkiMark are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-18
+
+Final stable release; the project is no longer maintained after this version
+(the repository stays public — downloads and forks are welcome). 0.2.9 was an
+internal working version that never shipped on its own: its content is
+delivered as part of 1.0.0, together with the closeout fixes below.
+
+Reliability and delivery hardening from a whole-project audit (state
+consistency, capture lifecycles, drawing invalidation, persistence and
+release gating).
+
+### Fixed
+
+- Hotkey conflict fallback: the effective (restored) binding is saved and
+  displayed when a new shortcut is occupied; `save_shortcuts` returns
+  effective bindings plus conflicts (A01).
+- Authoritative mode state: mode commands return real backend status with a
+  monotonic revision and session id; failed penetration exits resynchronize
+  instead of blindly flipping optimistic state; stale events/responses are
+  discarded (A03/A04).
+- Session-safe capture flows: blur-base / export / copy / zoom capture share a
+  session epoch and input-lock leases — clearing, exiting or a new session
+  during a capture can no longer restore stale UI or publish mixed snapshots;
+  exports render frozen snapshots (A02/A04).
+- Mosaic composition: annotations (including erasers) are layered over an
+  opaque base before sampling, so erasing cannot punch holes into the desktop
+  image that mosaic blocks would leak; export uses the same layer model,
+  verified with real-canvas pixel tests (A11).
+- Canvas invalidation: preview redraws after backing-store resize; identity
+  transform clears (correct when the pixel budget lowers effective DPR); the
+  eraser updates the fading layer immediately; mixed clear entries prune
+  expired fading strokes so the fade timer stops (A08–A10).
+- Settings persistence: field-level patches merged onto the latest backend
+  config; per-field dirty tracking in the overlay; one save uses one frozen
+  snapshot with per-section outcomes; failed config load blocks saving and
+  offers retry (A12–A14).
+- Native capture: `GetDIBits` no longer runs with the bitmap selected into a
+  DC; capture geometry is frozen from the overlay's monitor under the mode
+  lock; positioning no longer shows the window early; hide-failure rollback
+  respects the previous mode (A06/A07).
+- Export/clipboard: PNG signature + IHDR validation with a 9-megapixel decode
+  budget; `create_new` export filenames (no overwrites) (A19).
+- IPC least privilege: per-window capabilities with explicit app-command
+  permissions (A19).
+- Toolbar/input: pointer-id drag ownership, no stale toolbar move after the
+  input lock, validated stored positions, stroke finished before mode-key
+  coordinate changes, text-editor zoom anchor matches the visual origin,
+  undefined CSS tokens defined (A05/A20).
+- i18n: counter-tool label added; catalog completeness test catches keys
+  missing from both locales; shortcut labels retranslate live (A15).
+- Log rotation is now actually in place (closeout fix): over-limit logs keep
+  one bounded previous file (`akimark.log.1`) instead of being truncated;
+  a failed rename falls back to truncation so logging keeps working (BE-1/CONS-1).
+- Mosaic base is invalidated per session (closeout fix): with "keep drawings"
+  enabled, a new session samples the current screen for mosaic, not the
+  previous session's stale screenshot (FE-1).
+- Settings baseline advances after a successful save (closeout fix): follow-up
+  saves only submit new changes; failed saves replay the same diff (FE-2).
+- Export path display keeps the user-configured directory form (closeout fix):
+  toasts and returned paths no longer carry the Windows `\\?\` prefix, while
+  file writes still use the canonicalized path (BE-3).
+- Input-order and state guards (closeout fixes): pressing S is repeat-guarded
+  like C/D (FE-4); in-progress text is committed before the export snapshot is
+  frozen, matching the blur-base order (FE-3); `get_overlay_status` takes the
+  mode lock for its snapshot (BE-2); the drawing-mode rAF tail re-checks the
+  accepted status revision so a newer authoritative state (e.g. penetration) is
+  not overwritten (FE-5); the settings window title follows the UI language
+  (`AkiMark Settings` / `AkiMark 设置`, FE-6).
+
+### Changed
+
+- Toolchain: Node engines `^22.12.0 || ^24.0.0 || >=26.0.0`; Rust pinned 1.96.1
+  via `rust-toolchain.toml` with a verified 1.88.0 MSRV floor; Vitest 5
+  aligned with Vite 8; Vue moved to runtime dependencies (A16/A17).
+- CI/release: pinned action SHAs, Windows frontend smoke job, MSRV-floor job;
+  the release workflow verifies version consistency and runs the full test
+  suite at the tagged SHA before building the draft; installer digest printed
+  in the run summary (A18).
+- Logging: capture start/end carry an operation id and elapsed time; mode
+  transitions log the real previous mode; rotation keeps one bounded previous
+  log (A21).
+- Release pipeline (closeout fixes): the tag gate parses package-lock.json with
+  `-AsHashtable` (the root object's empty-name property crashed
+  `ConvertFrom-Json`), tolerates prerelease suffixes in the tag (`v1.0.0-rc0`
+  dry-runs compare against the `1.0.0` base), the installer summary glob
+  matches the `--target` two-level path, and the tag gate runs the same
+  prettier/rustfmt format checks as CI (REPO-1/REPO-2/REPO-8).
+- Docs (closeout): README/CONTRIBUTING/website switched to stable-release
+  wording with the v1.0.0 toolchain requirements (Node ≥ 22.12, Rust MSRV
+  1.88 / pinned 1.96.1); a Maintenance section states the project is final;
+  the release flow now requires merging back to `main` and waiting for green
+  CI before tagging the verified `main` SHA (REPO-5/REPO-6/REPO-9).
+
+### Maintenance ended / 项目终止维护
+
+AkiMark v1.0.0 is the final stable release. The project stops receiving
+updates; the repository stays public for download and forking.
+
+Tests: 140 → 146 frontend, 44 → 48 Rust; npm audit (2026-12-18): 0 production
+vulnerabilities, 5 dev-toolchain advisories (1 low / 2 moderate / 1 high /
+1 critical) — existing exemption policy unchanged.
+
 ## [0.2.8] - 2026-11-10
 
 Second- and third-round review: async mode-transition ordering, complete

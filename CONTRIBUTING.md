@@ -1,9 +1,9 @@
 # Contributing
 # 贡献指南
 
-Thanks for your interest in contributing to AkiMark! This is a small beta project, so keep it simple: file issues, suggest features, and open focused PRs.
+Thanks for your interest in contributing to AkiMark! This is a stable, feature-complete project (v1.0.0 is the final release, maintained on a best-effort basis), so keep changes focused: file issues, suggest improvements, and open focused PRs.
 
-感谢你对 AkiMark 的关注！这是一个小型内测项目，保持简单即可：报 issue、提建议、开聚焦的 PR。
+感谢你对 AkiMark 的关注！这是一个已定稿的稳定项目（v1.0.0 为最终版本，维护以尽力而为为准），改动保持聚焦即可：报 issue、提建议、开聚焦的 PR。
 
 ### Getting started / Setup
 ### 环境准备
@@ -32,7 +32,7 @@ src-tauri/    # Rust backend (config, shortcuts, overlay, win32, commands)
   ```bash
   npm run lint         # oxlint
   npm run format:check # prettier
-  npm test             # vitest (63 tests)
+  npm test             # vitest
   npm run build:fe     # vue-tsc + tsc(node) + vite
   cargo fmt            # in src-tauri
   cargo clippy --all-targets -- -D warnings
@@ -42,7 +42,7 @@ src-tauri/    # Rust backend (config, shortcuts, overlay, win32, commands)
   ```bash
   npm run lint         # oxlint
   npm run format:check # prettier
-  npm test             # vitest（63 个测试）
+  npm test             # vitest
   npm run build:fe     # vue-tsc + tsc(node) + vite
   cargo fmt            # 在 src-tauri 下
   cargo clippy --all-targets -- -D warnings
@@ -66,14 +66,24 @@ src-tauri/    # Rust backend (config, shortcuts, overlay, win32, commands)
 ### Releasing / 发布流程
 
 1. Update `CHANGELOG.md` and bump the version in **both** `package.json` and
-   `src-tauri/Cargo.toml` (`tauri.conf.json` follows `package.json`).
-2. Commit, then tag and push: `git tag v0.2.x && git push origin v0.2.x`.
-3. The `release.yml` workflow builds the NSIS installer and opens a **draft**
-   GitHub Release — review the notes, then publish.
+   `src-tauri/Cargo.toml`, then refresh the lockfile roots (`npm install` and any
+   `cargo` command re-syncs them; `tauri.conf.json` follows `package.json`).
+2. Merge the working branch back to `main` (fast-forward when possible) and wait
+   for `main` CI to go green — always tag the verified `main` SHA.
+3. Commit, then tag and push: `git tag -a vX.Y.Z <verified-sha> && git push origin vX.Y.Z`.
+4. The `release.yml` workflow **verifies first** (tag/package/Cargo/lock version
+   consistency + format/lint/tests/build at the tagged SHA), then builds the NSIS
+   installer and opens a **draft** GitHub Release with the installer digest in
+   the run summary — review the notes, then publish.
    (No updater: users download from Releases; the app does not self-update.)
 
 1. 更新 `CHANGELOG.md`，并在 `package.json` 与 `src-tauri/Cargo.toml` **两处**
-   同步 bump 版本号（`tauri.conf.json` 跟随 `package.json`）。
-2. 提交后打 tag 并推送：`git tag v0.2.x && git push origin v0.2.x`。
-3. `release.yml` 工作流会构建 NSIS 安装包并创建**草稿** GitHub Release——
-   检查说明后手动发布。（无自动更新：用户从 Releases 下载，应用不自更新。）
+   同步 bump 版本号，然后刷新锁文件根版本（`npm install` 与任意 `cargo`
+   命令会同步；`tauri.conf.json` 跟随 `package.json`）。
+2. 把工作分支合并回 `main`（能 ff 则 ff），等 `main` CI 全绿——tag 一律打在
+   已验证的 `main` SHA 上。
+3. 提交后打 annotated tag 并推送：`git tag -a vX.Y.Z <已验证 SHA> && git push origin vX.Y.Z`。
+4. `release.yml` 工作流**先验证再构建**（tag/package/Cargo/lock 四方版本一致性 +
+   该 SHA 的格式/lint/测试/构建），通过后才构建 NSIS 安装包并创建**草稿** GitHub
+   Release（运行摘要中输出安装包摘要）——检查说明后手动发布。
+   （无自动更新：用户从 Releases 下载，应用不自更新。）

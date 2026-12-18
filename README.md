@@ -7,7 +7,7 @@ AkiMark is a minimal, always-resident screen markup utility built with **Tauri v
 
 ![AkiMark](assets/icon-1024.png)
 
-> ⚠️ **Beta** — This is an informal preview release (v0.2.8). Features and behavior may change; expect rough edges.
+> ✅ **Stable** — v1.0.0 is the final stable release. The feature set is final; see the Maintenance section below.
 >
 > 🪟 **Windows only** — AkiMark targets Windows 10/11 (x64). Screen capture, click-through and cursor clamping rely on Win32 APIs; other platforms are not supported.
 
@@ -100,14 +100,15 @@ AkiMark's overlay modes are designed to be mutually self-consistent — each mod
 
 ### Requirements
 
-- [Node.js](https://nodejs.org/) ≥ 20
-- [Rust](https://rustup.rs/) (stable, 1.77+)
+- [Node.js](https://nodejs.org/) ≥ 22.12 (24 recommended)
+- [Rust](https://rustup.rs/) (MSRV 1.88 — verified; the repo pins 1.96.1 via `rust-toolchain.toml` so local builds and CI match)
 - [Tauri v2 CLI prerequisites](https://v2.tauri.app/start/prerequisites/) (Windows: WebView2)
 
-> 🔧 **Toolchain note** — newer stable Rust deprecates `AtomicU32::fetch_update` (renamed
-> `try_update`); the codebase keeps the old name with `#[allow(deprecated)]` so both older
-> local toolchains and the latest CI compile clean. Once the minimum toolchain ships
-> `try_update`, rename and drop the allow.
+> 🔧 **Toolchain note** — the primary Rust toolchain is pinned in `rust-toolchain.toml`
+> (1.96.1), and the declared MSRV floor (1.88.0) is checked in CI. Newer stable Rust
+> deprecates `AtomicU32::fetch_update` (renamed `try_update`); the codebase keeps the
+> old name with `#[allow(deprecated)]` so both older toolchains and pinned CI compile
+> clean. Once the floor ships `try_update`, rename and drop the allow.
 
 ### Run in development
 
@@ -186,6 +187,16 @@ Settings are persisted as JSON in the OS app-config directory (`%APPDATA%\com.ak
 
 ---
 
+## 🏁 Maintenance / 维护状态
+
+AkiMark v1.0.0 is the **final stable release** — the project is no longer
+updated. The repository stays public: releases remain downloadable and forks
+are welcome. Reported issues are not guaranteed to be addressed.
+/ AkiMark v1.0.0 为**最终稳定版**，项目停止更新；仓库保持公开，历史版本可下载、
+欢迎 fork。新报告的 issue 不保证处理。
+
+---
+
 ## 📄 License
 
 [MIT](LICENSE) © AkiroMusic
@@ -211,7 +222,7 @@ AkiMark 是一款基于 **Tauri v2 + Vue 3** 构建的极简常驻屏幕标注�
 
 ![AkiMark](assets/icon-1024.png)
 
-> ⚠️ **内测版** — 这是非正式的内测预览版（v0.2.8）。功能与行为可能随时调整，可能尚有不完善之处。
+> ✅ **稳定版** — v1.0.0 为最终稳定版，功能已定稿；维护状态见下方「维护状态」章节。
 >
 > 🪟 **仅支持 Windows** — AkiMark 面向 Windows 10/11（x64）。截屏、鼠标穿透与光标钳制依赖 Win32 API，不支持其他平台。
 
@@ -303,13 +314,15 @@ AkiMark 的叠加模式经过全面设计，保证逻辑完全自洽 —— 任�
 
 ### 环境要求
 
-- [Node.js](https://nodejs.org/) ≥ 20
-- [Rust](https://rustup.rs/)（稳定版，1.77+）
+- [Node.js](https://nodejs.org/) ≥ 22.12（推荐 24）
+- [Rust](https://rustup.rs/)（MSRV 1.88 —— 已验证；仓库经 `rust-toolchain.toml` 固定主工具链 1.96.1，本地与 CI 一致）
 - [Tauri v2 CLI 前置条件](https://v2.tauri.app/start/prerequisites/)（Windows：WebView2）
 
-> 🔧 **工具链说明** — 新版稳定版 Rust 已弃用 `AtomicU32::fetch_update`（更名为
-> `try_update`）；代码暂保留旧名并加 `#[allow(deprecated)]`，使较旧的本地工具链
-> 与最新 CI 均可干净编译。待最低工具链包含 `try_update` 后改名并移除 allow。
+> 🔧 **工具链说明** — 主 Rust 工具链在 `rust-toolchain.toml` 中固定为 1.96.1，
+> 声明的 MSRV 下限（1.88.0）在 CI 中有检查。新版稳定版 Rust 已弃用
+> `AtomicU32::fetch_update`（更名为 `try_update`）；代码暂保留旧名并加
+> `#[allow(deprecated)]`，使较旧工具链与固定版 CI 均可干净编译。
+> 待下限工具链包含 `try_update` 后改名并移除 allow。
 
 ### 开发运行
 
@@ -401,4 +414,4 @@ npm run icon         # 从 assets/icon-1024.png 生成
 
 ---
 
-*AkiroMusic 用 💙 打造 —— 内测版 v0.2.8*
+*AkiroMusic 用 💙 打造 —— 最终稳定版 v1.0.0*

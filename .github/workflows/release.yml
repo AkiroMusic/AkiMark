@@ -5,28 +5,99 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-
 jobs:
-  build-windows:
-    name: Build & draft release (NSIS)
+  verify:
+    # Tag 门禁（审查 A18）：版本一致性 + 该 SHA 的完整测试，全部通过才允许构建
+    name: Verify tag & tests (read-only)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: 22
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Version consistency (tag == package.json == Cargo.toml == lock root)
+        shell: pwsh
+        run: |
+          # 容忍预发布后缀（v1.0.0-rc0 → 1.0.0）：试运行 tag 与正式 tag 走同一门禁
+          $tag = ("${{ github.ref_name }}".TrimStart("v") -replace '[-+].*$', '')
+          $pkg = (Get-Content package.json | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          # lock 根对象含空键属性（""），-AsHashtable 才能解析（REPO-1）
+          $lock = (Get-Content package-lock.json | ConvertFrom-Json -AsHashtable).version
+          Write-Output "tag=$tag pkg=$pkg cargo=$cargo lock=$lock"
+          if ($tag -ne $pkg -or $tag -ne $cargo -or $tag -ne $lock) {
+            throw "version mismatch: tag=$tag pkg=$pkg cargo=$cargo lock=$lock"
+          }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.96.1"
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm run test
+
+      - name: Type check & build
+        run: npm run build:fe
+
+      # tag 门禁检查集与 ci.yml 对齐（收官审查 REPO-8）：补 format:check 与 rustfmt
+      - name: Rustfmt check
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Clippy (deny warnings)
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Cargo test
+        working-directory: src-tauri
+        run: cargo test --locked
+
+  build-windows:
+    name: Build & draft release (NSIS)
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Setup Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.96.1"
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
 
@@ -34,7 +105,7 @@ jobs:
         run: npm ci
 
       - name: Build and draft release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc461e45415bdb6144030364f7ebc5 # v0
         env:
           # 无签名密钥（updater 已移除）：仅产出 NSIS 安装包并创建草稿 Release
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -45,3 +116,14 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --target x86_64-pc-windows-msvc
+
+      - name: Installer digest (summary)
+        shell: pwsh
+        run: |
+          # --target x86_64-pc-windows-msvc 产出两层路径：target/<triple>/release/...
+          $exe = Get-ChildItem "src-tauri/target/*/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "installer not found" }
+          $h = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "installer: $($exe.Name)  size=$($exe.Length)  sha256=$h"
+          Write-Output $line
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $line
