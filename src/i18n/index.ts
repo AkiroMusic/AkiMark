@@ -6,6 +6,7 @@ const en: Messages = {
   "tool.pen": "Pen",
   "tool.highlighter": "Highlighter",
   "tool.eraser": "Eraser",
+  "tool.counter": "Counter",
   "tool.rect": "Rectangle",
   "tool.line": "Line",
   "tool.circle": "Circle",
@@ -40,6 +41,7 @@ const en: Messages = {
   "error.initFailed":
     "AkiMark failed to initialize — annotation may not work. Try restarting the app.",
   "settings.title": "Settings",
+  "settings.windowTitle": "AkiMark Settings",
   "settings.language": "Language",
   "settings.preserveDrawings": "Keep drawings on exit",
   "settings.preserveDrawingsDesc":
@@ -57,6 +59,12 @@ const en: Messages = {
   "settings.openSettingsOnStartup": "Open settings on startup",
   "settings.save": "Save",
   "settings.saved": "Saved",
+  "settings.saveFailedGeneral": "General settings",
+  "settings.saveFailedShortcuts": "Shortcuts",
+  "settings.saveFailedAutostart": "Launch at startup",
+  "settings.loadFailed":
+    "Failed to load settings — your saved configuration is untouched.",
+  "settings.retry": "Retry",
   "settings.shortcutConflict": "Shortcut occupied by another app",
   "settings.shortcut-empty": "Shortcut cannot be empty",
   "settings.shortcut-duplicate": "Shortcuts cannot be the same",
@@ -111,6 +119,7 @@ const zhCN: Messages = {
   "tool.pen": "画笔",
   "tool.highlighter": "荧光笔",
   "tool.eraser": "橡皮",
+  "tool.counter": "序号标注",
   "tool.rect": "矩形",
   "tool.line": "直线",
   "tool.circle": "圆形",
@@ -145,6 +154,7 @@ const zhCN: Messages = {
   "error.initFailed":
     "AkiMark 初始化失败，标注功能可能不可用，请尝试重启应用。",
   "settings.title": "设置",
+  "settings.windowTitle": "AkiMark 设置",
   "settings.language": "界面语言",
   "settings.preserveDrawings": "退出时保留笔迹",
   "settings.preserveDrawingsDesc": "隐藏标注层时不清空笔迹，下次唤出时恢复显示",
@@ -161,6 +171,11 @@ const zhCN: Messages = {
   "settings.openSettingsOnStartup": "启动时打开设置",
   "settings.save": "保存",
   "settings.saved": "已保存",
+  "settings.saveFailedGeneral": "常规设置",
+  "settings.saveFailedShortcuts": "快捷键",
+  "settings.saveFailedAutostart": "开机自启动",
+  "settings.loadFailed": "设置加载失败——已保存的配置未被修改。",
+  "settings.retry": "重试",
   "settings.shortcutConflict": "快捷键被其他程序占用",
   "settings.shortcut-empty": "快捷键不能为空",
   "settings.shortcut-duplicate": "快捷键不能重复",
@@ -210,8 +225,17 @@ const catalogs: Record<string, Messages> = {
   "zh-CN": zhCN,
 };
 
-const locale = ref<"en" | "zh-CN">(
-  (navigator.language.startsWith("zh") ? "zh-CN" : "en") as "en" | "zh-CN",
+export type Locale = "en" | "zh-CN";
+
+/** 枚举语言包登记的全部 key（完整性测试用：修复"两包同时缺 key"的
+ * 测试盲点——此前只对比"有译文的 key"，两边都缺的 key 会被同时过滤
+ * 掉并通过断言，审查 A15） */
+export function catalogKeys(locale: Locale): string[] {
+  return Object.keys(catalogs[locale]);
+}
+
+const locale = ref<Locale>(
+  (navigator.language.startsWith("zh") ? "zh-CN" : "en") as Locale,
 );
 
 /** 极简 i18n：dot-path 查表，无外部依赖 */
@@ -221,8 +245,12 @@ export function useI18n() {
   return {
     locale,
     t,
-    setLocale: (l: "en" | "zh-CN") => {
+    setLocale: (l: Locale) => {
       locale.value = l;
+      // 文档语言属性同步（无障碍/外部工具读取）；node 测试环境无 document
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = l;
+      }
     },
   };
 }

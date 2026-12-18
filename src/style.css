@@ -70,6 +70,11 @@
   --radius-md: 16px;
   --radius-lg: 24px;
   --radius-full: 999px;
+  /* 历史引用的补充 token（审查 A20：此前未定义，CSS var 取不到值
+     导致文字输入框的圆角/底色/阴影丢失） */
+  --radius-xs: 6px;
+  --surface: var(--surface-1);
+  --shadow-float: var(--shadow-2);
 
   /* ---- Spacing ---- */
   --space-1: 4px;

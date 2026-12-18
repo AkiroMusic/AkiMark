@@ -1,0 +1,16 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "settings-capability",
+  "description": "AkiMark settings window: settings/shortcuts/autostart commands plus the directory dialog.",
+  "windows": ["settings"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "allow-get-config",
+    "allow-save-general",
+    "allow-save-shortcuts",
+    "allow-get-shortcut-conflicts",
+    "allow-get-autostart",
+    "allow-set-autostart"
+  ]
+}

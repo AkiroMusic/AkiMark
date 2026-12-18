@@ -2,6 +2,7 @@ mod capture;
 mod commands;
 mod config;
 mod error;
+mod image_payload;
 mod log;
 mod overlay;
 mod shortcuts;
@@ -172,6 +173,7 @@ pub fn run() {
             commands::save_drawing_prefs,
             commands::save_shortcuts,
             commands::get_shortcut_conflicts,
+            commands::get_overlay_status,
             commands::exit_drawing,
             commands::enter_penetration_mode,
             commands::exit_penetration_mode,

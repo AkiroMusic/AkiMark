@@ -1,10 +1,19 @@
 {
   "$schema": "gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "AkiMark default capability",
-  "windows": ["overlay", "settings"],
+  "identifier": "overlay-capability",
+  "description": "AkiMark overlay window: only the commands the overlay UI invokes.",
+  "windows": ["overlay"],
   "permissions": [
     "core:default",
-    "dialog:allow-open"
+    "allow-get-config",
+    "allow-save-drawing-prefs",
+    "allow-exit-drawing",
+    "allow-enter-penetration-mode",
+    "allow-exit-penetration-mode",
+    "allow-set-board-active",
+    "allow-get-overlay-status",
+    "allow-capture-screen",
+    "allow-save-export",
+    "allow-copy-png-to-clipboard"
   ]
 }

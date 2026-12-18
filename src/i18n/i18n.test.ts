@@ -1,18 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { useI18n } from "./index";
+import { catalogKeys, useI18n, type Locale } from "./index";
+import { TOOL_DEFS } from "../constants/tools";
 
-// i18n 模块级 locale 状态在测试间共享：用例按序编写，末尾复位
+const LOCALES: Locale[] = ["en", "zh-CN"];
 
-describe("i18n 极简实现", () => {
+describe("i18n 完整性", () => {
   it("两种语言包 key 集合完全一致（缺 key 会以裸 key 形式漏给用户）", () => {
-    // 经由 t() 的回退行为间接校验：分别枚举两个 catalog 的 key
-    // （模块未导出 catalogs，这里用 en 包的已知 key 抽样 + 全量对比的行为式做法）
+    expect(new Set(catalogKeys("zh-CN"))).toEqual(new Set(catalogKeys("en")));
+  });
+
+  it("每个登记 key 都有非裸值译文（审查 A15：两包同时缺 key 的测试盲点修复）", () => {
     const { t, setLocale } = useI18n();
-    setLocale("en");
-    const enKeys = collectKeys(t);
-    setLocale("zh-CN");
-    const zhKeys = collectKeys(t);
-    expect(zhKeys).toEqual(enKeys);
+    for (const locale of LOCALES) {
+      setLocale(locale);
+      for (const key of catalogKeys(locale)) {
+        expect(t(key), `${locale} ${key}`).not.toBe(key);
+      }
+    }
+  });
+
+  it("TOOL_DEFS 每个工具标签在两种语言都有译文（tool.counter 此前两包同缺）", () => {
+    const { t, setLocale } = useI18n();
+    for (const locale of LOCALES) {
+      setLocale(locale);
+      for (const def of TOOL_DEFS) {
+        expect(t(def.label), `${locale} ${def.label}`).not.toBe(def.label);
+      }
+    }
   });
 
   it("未知 key 原样返回（回退可见，而非抛错/空白）", () => {
@@ -28,22 +42,3 @@ describe("i18n 极简实现", () => {
     expect(t("settings.title")).toBe("设置");
   });
 });
-
-/** 通过探测已知前缀收集 key（模块未导出 catalogs，行为式收集） */
-function collectKeys(t: (key: string) => string): string[] {
-  // 用回退特性无法枚举；改为固定清单对比 —— 取两包共有的代表性 key 做行为断言
-  const probes = [
-    "tool.pen",
-    "tool.counter",
-    "action.copy",
-    "action.copied",
-    "action.copyFailed",
-    "action.blurReady",
-    "action.penetrationFailed",
-    "error.initFailed",
-    "settings.language",
-    "settings.preserveDrawings",
-    "settings.helpInCtrlD",
-  ];
-  return probes.filter((k) => t(k) !== k);
-}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { TOOL_DEFS, TOOL_WIDTH_GROUP, WIDTH_MAX } from "../constants/tools";
 import { COLOR_PALETTE } from "../constants/colors";
 import { useI18n } from "../i18n";
@@ -117,21 +117,45 @@ const rootEl = ref<HTMLElement | null>(null);
 const pos = ref<{ x: number; y: number } | null>(
   props.initialPosition ? { ...props.initialPosition } : null,
 );
-let dragOrigin: { x: number; y: number; px: number; py: number } | null = null;
+// 拖动手势持有指针 id（审查 A20）：第二指针的 move/up 不干扰进行中的拖动
+let dragOrigin: {
+  x: number;
+  y: number;
+  px: number;
+  py: number;
+  pointerId: number;
+} | null = null;
 
 function onDragStart(e: PointerEvent) {
   // 输入锁期间不得开始拖动（inert 正常路径已拦，此处兜底绕过路径）
   if (props.locked) return;
+  // 仅左键拖动：右键/中键不占用拖动手势
+  if (e.button !== 0) return;
   // 只允许从工具栏空白区拖动；按钮/色块/输入框照常工作
   const target = e.target as HTMLElement | null;
   if (target?.closest("button, input")) return;
   const rect = rootEl.value?.getBoundingClientRect();
   if (!rect) return;
-  dragOrigin = { x: e.clientX, y: e.clientY, px: rect.left, py: rect.top };
-  rootEl.value?.setPointerCapture(e.pointerId);
+  dragOrigin = {
+    x: e.clientX,
+    y: e.clientY,
+    px: rect.left,
+    py: rect.top,
+    pointerId: e.pointerId,
+  };
+  // setPointerCapture 在 happy-dom 等测试环境不存在：能力检测后捕获
+  if (typeof rootEl.value?.setPointerCapture === "function") {
+    try {
+      rootEl.value.setPointerCapture(e.pointerId);
+    } catch {
+      // 指针已释放等场景下 setPointerCapture 会抛错，忽略即可
+    }
+  }
 }
 function onDragMove(e: PointerEvent) {
   if (!dragOrigin || !rootEl.value) return;
+  // 非拖动手势的指针不移动工具栏（触屏第二指/第二笔）
+  if (e.pointerId !== dragOrigin.pointerId) return;
   // 锁置位后终止已开始的拖动：inert 不影响 setPointerCapture 捕获中的
   // 指针事件流，需显式清 origin 并释放捕获（九轮复审 P3）
   if (props.locked) {
@@ -156,9 +180,20 @@ function onDragMove(e: PointerEvent) {
   );
   pos.value = { x, y };
 }
-function onDragEnd() {
+function onDragEnd(_e: PointerEvent) {
   if (!dragOrigin) return;
+  const pointerId = dragOrigin.pointerId;
   dragOrigin = null;
+  // 释放捕获（忽略已释放场景）；锁置位后的结束不提交位置——
+  // 锁窗口内 pointerup 不得再 emit toolbarMoved（审查 A20 收尾边界）
+  if (typeof rootEl.value?.releasePointerCapture === "function") {
+    try {
+      rootEl.value.releasePointerCapture(pointerId);
+    } catch {
+      // 已释放时忽略
+    }
+  }
+  if (props.locked) return;
   if (pos.value) emit("toolbarMoved", { ...pos.value });
 }
 /** 把位置钳制到当前视口内（载入记忆/窗口尺寸变化时调用；rect 为缩放后视觉盒） */
@@ -182,6 +217,13 @@ onMounted(() => {
 function onWindowResize() {
   if (pos.value) pos.value = clampPos(pos.value);
 }
+// 整体缩放变化后按新的视觉盒重新钳制（审查 A20：缩放后位置不得漂出视口）
+watch(
+  () => props.scale,
+  () => {
+    if (pos.value) pos.value = clampPos(pos.value);
+  },
+);
 onBeforeUnmount(() => {
   dragOrigin = null;
   window.removeEventListener("resize", onWindowResize);
@@ -226,6 +268,7 @@ const rootStyle = computed(() => {
         class="tool-btn"
         :class="{ active: isActiveTool(def.id) }"
         :title="def.hotkey ? `${t(def.label)} (${def.hotkey})` : t(def.label)"
+        :aria-label="t(def.label)"
         @click="emit('selectTool', def.id)"
       >
         <svg
@@ -304,6 +347,7 @@ const rootStyle = computed(() => {
         class="mini-btn"
         :class="{ active: spotlight }"
         :title="t('action.spotlight')"
+        :aria-label="t('action.spotlight')"
         @click="emit('toggleSpotlight')"
       >
         <svg
@@ -325,6 +369,9 @@ const rootStyle = computed(() => {
         :class="{ active: zoom }"
         :disabled="board !== 'none'"
         :title="board !== 'none' ? t('action.zoomInBoard') : t('action.zoom')"
+        :aria-label="
+          board !== 'none' ? t('action.zoomInBoard') : t('action.zoom')
+        "
         @click="emit('toggleZoom')"
       >
         <svg
@@ -346,6 +393,9 @@ const rootStyle = computed(() => {
         :title="
           board === 'black' ? t('action.boardBlack') : t('action.boardWhite')
         "
+        :aria-label="
+          board === 'black' ? t('action.boardBlack') : t('action.boardWhite')
+        "
         @click="emit('toggleBoard')"
       >
         <svg
@@ -363,6 +413,7 @@ const rootStyle = computed(() => {
       <button
         class="mini-btn"
         :title="t('action.export')"
+        :aria-label="t('action.export')"
         @click="emit('export')"
       >
         <svg
@@ -377,7 +428,12 @@ const rootStyle = computed(() => {
           <path d="M7 8 L12 3 L17 8 M12 3 V15" />
         </svg>
       </button>
-      <button class="mini-btn" :title="t('action.copy')" @click="emit('copy')">
+      <button
+        class="mini-btn"
+        :title="t('action.copy')"
+        :aria-label="t('action.copy')"
+        @click="emit('copy')"
+      >
         <svg
           viewBox="0 0 24 24"
           fill="none"
@@ -396,6 +452,7 @@ const rootStyle = computed(() => {
         class="mini-btn"
         :disabled="!canUndo"
         :title="t('action.undo')"
+        :aria-label="t('action.undo')"
         @click="emit('undo')"
       >
         <svg
@@ -413,6 +470,7 @@ const rootStyle = computed(() => {
         class="mini-btn"
         :disabled="!canRedo"
         :title="t('action.redo')"
+        :aria-label="t('action.redo')"
         @click="emit('redo')"
       >
         <svg
@@ -430,6 +488,7 @@ const rootStyle = computed(() => {
         class="mini-btn"
         :disabled="!canClear"
         :title="t('action.clear')"
+        :aria-label="t('action.clear')"
         @click="emit('clear')"
       >
         <svg
@@ -447,6 +506,11 @@ const rootStyle = computed(() => {
         class="mini-btn"
         :disabled="board !== 'none'"
         :title="
+          board !== 'none'
+            ? t('action.penetrateInBoard')
+            : t('action.penetrate')
+        "
+        :aria-label="
           board !== 'none'
             ? t('action.penetrateInBoard')
             : t('action.penetrate')
@@ -470,6 +534,7 @@ const rootStyle = computed(() => {
       <button
         class="mini-btn danger"
         :title="t('action.exit')"
+        :aria-label="t('action.exit')"
         @click="emit('exit')"
       >
         <svg
