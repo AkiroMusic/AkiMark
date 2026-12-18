@@ -1,12 +1,16 @@
+import { fileURLToPath, URL } from "node:url";
 import { defineConfig } from "vitest/config";
 import vue from "@vitejs/plugin-vue";
 
 export default defineConfig({
-  // as unknown：vitest 3.x 的 Plugin<Api> 类型与 vite 8 的 PluginOption 存在
-  // 版本间声明冲突（运行时兼容），待 vitest 适配 vite 8 后可移除
-  plugins: [vue() as never],
+  plugins: [vue()],
+  resolve: {
+    alias: {
+      "@": fileURLToPath(new URL("./src", import.meta.url)),
+    },
+  },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "tests/**/*.test.ts"],
   },
 });

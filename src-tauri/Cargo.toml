@@ -1,7 +1,9 @@
 [package]
 name = "akimark"
-version = "0.2.8"
-rust-version = "1.77.2"
+version = "1.0.0"
+# MSRV：锁定依赖（image 0.25.10 / time / serde_with / darling）声明 1.88，
+# 已在本地用 cargo +1.88.0 check 验证；主工具链固定 1.96.1（rust-toolchain.toml）
+rust-version = "1.88.0"
 description = "AkiMark - 轻量级屏幕标注工具（Ethereal Glass）"
 authors = ["Akiro"]
 license = "MIT"

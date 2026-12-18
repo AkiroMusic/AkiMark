@@ -1,0 +1,5 @@
+# Pinned primary Rust toolchain（CI 与本地一致，保证可复现构建）。
+# 锁定依赖（image 0.25.10 / time 0.3.55 / serde_with 3.21 / darling 0.23）声明
+# rust-version = 1.88，故仓库 MSRV 为 1.88.0；主工具链选 1.96.1（本地已装、CI 可复现）。
+[toolchain]
+channel = "1.96.1"

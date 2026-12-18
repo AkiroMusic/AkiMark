@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { fileURLToPath, URL } from "node:url";
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 
@@ -19,8 +19,8 @@ export default defineConfig({
     // 多页：overlay 窗口 + settings 窗口各自独立 html
     rollupOptions: {
       input: {
-        main: resolve(__dirname, "index.html"),
-        settings: resolve(__dirname, "settings.html"),
+        main: fileURLToPath(new URL("./index.html", import.meta.url)),
+        settings: fileURLToPath(new URL("./settings.html", import.meta.url)),
       },
     },
   },
