@@ -170,4 +170,51 @@ describe("usePrefsSync 基线比对与按需落盘", () => {
     expect(invokeMock).toHaveBeenCalledTimes(1);
     expect(invokeMock.mock.calls[0][1].lineWidths.stroke).toBe(8);
   });
+
+  it("A13: 未落盘的最近颜色不被外部采纳清掉（加色 → 工具广播 → flush 必须保存）", async () => {
+    const { prefs } = setup();
+    prefs.applyConfig(makeConfig(3));
+    // 用户取色器加入最近颜色（保存防抖中）
+    prefs.addRecentColor("#123456");
+    // 设置窗口保存无关/相关设置 → config-changed 广播采纳了新工具
+    const cfg = makeConfig(3);
+    cfg.general.defaultTool = "highlighter";
+    prefs.applyConfigUpdate(cfg);
+    // 退出标注兜底：最近颜色的脏状态必须仍在，保存须携带它
+    prefs.flushPrefsSave();
+    await vi.runAllTimersAsync();
+    expect(invokeMock).toHaveBeenCalledWith(
+      "save_drawing_prefs",
+      expect.objectContaining({
+        tool: "highlighter",
+        recentColors: ["#123456"],
+      }),
+    );
+  });
+
+  it("A13: 保存期间发生外部采纳 → 基线不回退，差异字段按比较重算 dirty", async () => {
+    let resolveFirst!: (v: unknown) => void;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const { drawing, prefs } = setup();
+    prefs.applyConfig(makeConfig(3));
+    // 第一次保存：线宽 7（在途）
+    drawing.lineWidths.value = { stroke: 7, highlighter: 10, eraser: 12 };
+    prefs.schedulePrefsSave();
+    await vi.runAllTimersAsync();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    // 在途期间外部采纳线宽 28（config-changed）
+    prefs.applyConfigUpdate(makeConfig(28));
+    expect(drawing.lineWidths.value.stroke).toBe(28);
+    // 第一次保存成功：基线不得回退到 7（会触发"磁盘旧值反向采纳"）
+    resolveFirst(undefined);
+    await vi.runAllTimersAsync();
+    // 第二次保存把当前值 28 落盘（差异字段保持 dirty）
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock.mock.calls[1][1].lineWidths.stroke).toBe(28);
+  });
 });

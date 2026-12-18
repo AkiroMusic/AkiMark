@@ -5,6 +5,16 @@ use crate::config::Shortcuts as ShortcutConfig;
 use crate::error::{AppError, AppResult};
 use crate::overlay::{self, AppState};
 
+/// save_shortcuts 的结果：实际生效的绑定 + 注册失败的键（被其他程序占用）。
+/// effective 是运行时真实注册的绑定；磁盘配置、返回值与注册状态三者一致
+///（修复：此前"新键失败、旧键恢复成功"时配置仍记录失败的新键）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedShortcuts {
+    pub effective: ShortcutConfig,
+    pub conflicts: Vec<String>,
+}
+
 /// 注册全部全局快捷键（先注销再注册，支持配置变更）。
 /// 单个热键被系统占用时不中断启动，收集冲突并广播给前端（设置窗口显示）。
 pub fn register_shortcuts(app: &AppHandle) -> AppResult<()> {
@@ -16,7 +26,7 @@ pub fn register_shortcuts(app: &AppHandle) -> AppResult<()> {
         .clone();
     let shortcuts = config.shortcuts;
 
-    // 先注销所有已注册的
+    // 启动路径注销失败仅记录：全新进程通常没有已注册热键，继续注册是安全的。
     if let Err(e) = app.global_shortcut().unregister_all() {
         crate::log::log(&format!("register_shortcuts: unregister_all 失败: {e}"));
     }
@@ -101,6 +111,38 @@ fn register_one(
     }
 }
 
+/// 单个绑定的注册结果解析（纯函数 seam，测试注入 register，无需 tauri mock）。
+///
+/// 语义：
+/// - 新键注册成功 → 生效值 = 新键，无冲突；
+/// - 新键失败：
+///   - 旧值 == 新值（外部占用）→ 生效值清空（未绑定），冲突 = [新值]；
+///   - 旧值注册成功 → 生效值 = 旧值（回滚真实生效），冲突 = [新值]；
+///   - 旧值也失败 → 生效值清空，冲突 = [新值, 旧值]；
+///   - 旧值为空（此前未绑定）→ 生效值保持空，冲突 = [新值]。
+///
+/// 生效值是唯一被写盘/提交的结果——修复此前"旧键恢复成功但配置仍记录
+/// 失败新键"的三方不一致（系统用旧键、磁盘记新键、界面显示新键）。
+fn resolve_binding(
+    requested: &str,
+    old: &str,
+    mut register: impl FnMut(&str) -> bool,
+) -> (String, Vec<String>) {
+    if register(requested) {
+        return (requested.to_string(), Vec::new());
+    }
+    let mut conflicts = vec![requested.to_string()];
+    if old == requested {
+        return (String::new(), conflicts);
+    }
+    if register(old) {
+        (old.to_string(), conflicts)
+    } else {
+        conflicts.push(old.to_string());
+        (String::new(), conflicts)
+    }
+}
+
 /// 校验快捷键字符串可解析（保存前校验）。
 pub fn validate_shortcut(accel: &str) -> AppResult<()> {
     if accel.trim().is_empty() {
@@ -113,6 +155,8 @@ pub fn validate_shortcut(accel: &str) -> AppResult<()> {
 }
 
 /// 校验提交的快捷键集合内无重复绑定（重复无意义，且会误报"与其他程序冲突"）。
+/// 按解析后的键值判断语义等价：修饰键顺序与别名（Control/Ctrl、CmdOrCtrl）
+/// 不产生假重复，也不漏检真重复。
 pub fn validate_no_duplicates(shortcuts: &ShortcutConfig) -> AppResult<()> {
     let mut seen = std::collections::HashSet::new();
     for s in [
@@ -124,17 +168,25 @@ pub fn validate_no_duplicates(shortcuts: &ShortcutConfig) -> AppResult<()> {
         if trimmed.is_empty() {
             continue; // 空 = 未绑定
         }
-        if !seen.insert(trimmed.to_string()) {
+        let parsed = trimmed
+            .parse::<Shortcut>()
+            .map_err(|_| AppError::InvalidShortcut(s.into()))?;
+        if !seen.insert(parsed) {
             return Err(AppError::DuplicateShortcut(trimmed.into()));
         }
     }
     Ok(())
 }
 
-/// 保存快捷键并重注册；返回注册失败的快捷键列表（被其他程序占用）。
-/// 失败的快捷键不会写入配置，其余正常生效。
-pub fn save_shortcuts(app: &AppHandle, shortcuts: ShortcutConfig) -> AppResult<Vec<String>> {
-    // 集合内去重校验
+/// 保存快捷键并重注册；返回实际生效的绑定与注册失败的键（被其他程序占用）。
+///
+/// 顺序：校验 → 注销全部 → 逐项注册解析出 effective → 落盘 effective →
+/// 提交内存 → 广播。unregister_all 失败说明处理器状态未知，直接终止保存
+///（不进入"状态未知却报成功"的路径）；effective 落盘失败重试一次，仍失败
+/// 则如实返回错误（运行时已是 effective 绑定，磁盘暂留旧值，下次成功保存
+/// 或重启以内存为准自愈）。
+pub fn save_shortcuts(app: &AppHandle, shortcuts: ShortcutConfig) -> AppResult<SavedShortcuts> {
+    // 集合内去重校验（语义等价判定）
     validate_no_duplicates(&shortcuts)?;
     // 校验全部
     validate_shortcut(&shortcuts.toggle_drawing)?;
@@ -150,90 +202,58 @@ pub fn save_shortcuts(app: &AppHandle, shortcuts: ShortcutConfig) -> AppResult<V
         .clone();
     let old_shortcuts = old_config.shortcuts.clone();
 
-    // 先落盘新配置，再注册；注册失败回滚内存配置（磁盘与内存保持一致）
-    let mut new_config = old_config.clone();
-    new_config.shortcuts = shortcuts.clone();
-    crate::config::save_config(app, &new_config)?;
-
     if let Err(e) = app.global_shortcut().unregister_all() {
-        crate::log::log(&format!("save_shortcuts: unregister_all 失败: {e}"));
+        crate::log::log(&format!(
+            "save_shortcuts: unregister_all 失败，终止保存（处理器状态未知）: {e}"
+        ));
+        return Err(AppError::Shortcut(e));
     }
 
     let mut conflicts: Vec<String> = Vec::new();
-    let ok_drawing = register_one(app, &shortcuts.toggle_drawing, |app, state| {
-        overlay::toggle_drawing(app, state, "hotkey:toggle_drawing")
-    });
-    let ok_clear = register_one(app, &shortcuts.clear_drawing, |app, _state| {
-        let _ = app.emit("clear-drawing", true);
-    });
-    let ok_penetration = register_one(app, &shortcuts.toggle_penetration, |app, state| {
-        overlay::toggle_penetration_mode(app, state)
-    });
-
-    // 冲突项回滚到旧值；旧值重新注册也失败时，加入冲突并清空配置
-    //（新旧相同的分支不再重复 push：新值失败时已入列表，old == new）
-    if !ok_drawing {
-        conflicts.push(shortcuts.toggle_drawing.clone());
-        let old = &old_shortcuts.toggle_drawing;
-        if old != &shortcuts.toggle_drawing {
-            if !register_one(app, old, |app, state| {
+    let (eff_drawing, c) = resolve_binding(
+        &shortcuts.toggle_drawing,
+        &old_shortcuts.toggle_drawing,
+        |accel| {
+            register_one(app, accel, |app, state| {
                 overlay::toggle_drawing(app, state, "hotkey:toggle_drawing")
-            }) {
-                // 旧值也被占用：加入冲突并清空配置
-                conflicts.push(old.clone());
-                new_config.shortcuts.toggle_drawing = String::new();
-            }
-        } else {
-            // 新旧相同但注册失败（外部占用）：清空配置
-            new_config.shortcuts.toggle_drawing = String::new();
-        }
-    }
-    if !ok_clear {
-        conflicts.push(shortcuts.clear_drawing.clone());
-        let old = &old_shortcuts.clear_drawing;
-        if old != &shortcuts.clear_drawing {
-            if !register_one(app, old, |app, _state| {
+            })
+        },
+    );
+    conflicts.extend(c);
+    let (eff_clear, c) = resolve_binding(
+        &shortcuts.clear_drawing,
+        &old_shortcuts.clear_drawing,
+        |accel| {
+            register_one(app, accel, |app, _state| {
                 let _ = app.emit("clear-drawing", true);
-            }) {
-                conflicts.push(old.clone());
-                new_config.shortcuts.clear_drawing = String::new();
-            }
-        } else {
-            new_config.shortcuts.clear_drawing = String::new();
-        }
-    }
-    if !ok_penetration {
-        conflicts.push(shortcuts.toggle_penetration.clone());
-        let old = &old_shortcuts.toggle_penetration;
-        if old != &shortcuts.toggle_penetration {
-            if !register_one(app, old, |app, state| {
-                overlay::toggle_penetration_mode(app, state)
-            }) {
-                conflicts.push(old.clone());
-                new_config.shortcuts.toggle_penetration = String::new();
-            }
-        } else {
-            new_config.shortcuts.toggle_penetration = String::new();
-        }
+            })
+        },
+    );
+    conflicts.extend(c);
+    let (eff_penetration, c) = resolve_binding(
+        &shortcuts.toggle_penetration,
+        &old_shortcuts.toggle_penetration,
+        |accel| register_one(app, accel, overlay::toggle_penetration_mode),
+    );
+    conflicts.extend(c);
+
+    let mut new_config = old_config.clone();
+    new_config.shortcuts = ShortcutConfig {
+        toggle_drawing: eff_drawing,
+        clear_drawing: eff_clear,
+        toggle_penetration: eff_penetration,
+    };
+
+    // effective（含回滚结果）落盘；失败重试一次，仍失败如实报错
+    if let Err(e) = crate::config::save_config(app, &new_config) {
+        crate::log::log(&format!(
+            "save_shortcuts: effective 落盘失败（重试前）: {e}"
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        crate::config::save_config(app, &new_config)?;
     }
 
-    // 若有回滚（冲突项恢复旧值/清空），重新落盘保持磁盘与内存一致。
-    // 回滚落盘失败重试一次：再失败时磁盘暂留新快捷键、运行时已是旧值，
-    // 两者不一致但下次任何成功的配置保存会以内存为准自愈（自愈性质，
-    // 不为极端磁盘故障引入更复杂的事务机制）；运行时与内存始终一致。
-    if !conflicts.is_empty() {
-        if let Err(e) = crate::config::save_config(app, &new_config) {
-            crate::log::log(&format!("save_shortcuts: 回滚落盘失败（重试前）: {e}"));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if let Err(e2) = crate::config::save_config(app, &new_config) {
-                crate::log::log(&format!(
-                    "save_shortcuts: 回滚落盘重试仍失败（磁盘暂留新值，待下次保存自愈）: {e2}"
-                ));
-            }
-        }
-    }
-
-    // 更新内存配置并广播
+    // 更新内存配置并广播（磁盘已确认 effective 后才提交）
     *state.config.lock().unwrap_or_else(|e| e.into_inner()) = new_config.clone();
     crate::config::broadcast_config(app, &new_config);
 
@@ -243,13 +263,61 @@ pub fn save_shortcuts(app: &AppHandle, shortcuts: ShortcutConfig) -> AppResult<V
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = conflicts.clone();
 
-    Ok(conflicts)
+    Ok(SavedShortcuts {
+        effective: new_config.shortcuts,
+        conflicts,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_no_duplicates, validate_shortcut};
+    use super::{resolve_binding, validate_no_duplicates, validate_shortcut};
+    use crate::config::Shortcuts as ShortcutConfig;
     use crate::error::AppError;
+
+    #[test]
+    fn binding_new_succeeds() {
+        let (effective, conflicts) =
+            resolve_binding("Ctrl+Shift+R", "Ctrl+Alt+R", |accel| accel != "occupied");
+        assert_eq!(effective, "Ctrl+Shift+R");
+        assert!(conflicts.is_empty());
+    }
+
+    #[test]
+    fn binding_new_fail_old_restored() {
+        // A01 回归：新键失败、旧键恢复成功 → 生效值必须是旧键，
+        // 此前实现会在这里把失败的新键留在配置里（三方不一致）
+        let (effective, conflicts) = resolve_binding("Ctrl+Shift+R", "Ctrl+Alt+R", |accel| {
+            accel == "Ctrl+Alt+R" || accel == "unbound-ok"
+        });
+        assert_eq!(effective, "Ctrl+Alt+R");
+        assert_eq!(conflicts, vec!["Ctrl+Shift+R"]);
+    }
+
+    #[test]
+    fn binding_both_fail_clears() {
+        let (effective, conflicts) = resolve_binding("Ctrl+Shift+R", "Ctrl+Alt+R", |_| false);
+        assert_eq!(effective, "");
+        assert_eq!(conflicts, vec!["Ctrl+Shift+R", "Ctrl+Alt+R"]);
+    }
+
+    #[test]
+    fn binding_same_old_and_new_fail_clears() {
+        // 用户重新保存一个被外部占用的原绑定：不再重复注册，生效值清空
+        let (effective, conflicts) = resolve_binding("Ctrl+Shift+R", "Ctrl+Shift+R", |_| false);
+        assert_eq!(effective, "");
+        assert_eq!(conflicts, vec!["Ctrl+Shift+R"]);
+    }
+
+    #[test]
+    fn binding_unbound_old_stays_unbound() {
+        // 旧值为空（此前未绑定）：新键失败 → 生效值保持未绑定，不得保留失败的新键
+        let (effective, conflicts) = resolve_binding("Ctrl+Shift+R", "", |accel| {
+            accel.is_empty() // 空 = 未绑定，register_one 视为成功
+        });
+        assert_eq!(effective, "");
+        assert_eq!(conflicts, vec!["Ctrl+Shift+R"]);
+    }
 
     #[test]
     fn valid_shortcuts_pass() {
@@ -303,8 +371,6 @@ mod tests {
 
     #[test]
     fn duplicate_shortcuts_are_rejected() {
-        use crate::config::Shortcuts as ShortcutConfig;
-        // 同一集合内重复绑定：无意义，且会误报"与其他程序冲突"
         let dup = ShortcutConfig {
             toggle_drawing: "Ctrl+Shift+R".into(),
             clear_drawing: "Ctrl+Shift+R".into(),
@@ -322,5 +388,20 @@ mod tests {
             toggle_penetration: "Ctrl+Shift+X".into(),
         };
         assert!(validate_no_duplicates(&ok).is_ok());
+    }
+
+    #[test]
+    fn duplicates_detected_semantically() {
+        // 语义等价：修饰键顺序与别名不同但解析结果相同的绑定视为重复
+        let dup = ShortcutConfig {
+            toggle_drawing: "Ctrl+Shift+R".into(),
+            clear_drawing: "Shift+Ctrl+R".into(),
+            toggle_penetration: "Control+Shift+R".into(),
+        };
+        let err = validate_no_duplicates(&dup).unwrap_err();
+        assert!(
+            matches!(err, AppError::DuplicateShortcut(_)),
+            "语义重复应被拒绝，得到 {err:?}"
+        );
     }
 }

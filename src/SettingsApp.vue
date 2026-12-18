@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, Shortcuts } from "./configTypes";
+import type { AppConfig, SavedShortcuts, Shortcuts } from "./configTypes";
 import { COLOR_PALETTE, DEFAULT_COLOR } from "./constants/colors";
 import { TOOL_DEFS, TOAST_DURATION_MS, WIDTH_MAX } from "./constants/tools";
 import { useI18n } from "./i18n";
-import { buildGeneralPayload } from "./settingsGeneral";
+import { buildGeneralPatch, toFormState } from "./settingsGeneral";
+import type { GeneralFormState } from "./settingsGeneral";
 import type { Tool } from "./composables/drawingTypes";
 
 const { t, setLocale } = useI18n();
@@ -37,6 +38,10 @@ const loading = ref(true);
 const saving = ref(false);
 const savedToast = ref(false);
 const errorMsg = ref("");
+/** 首次配置加载失败：阻止用默认表单静默覆盖既有配置（审查 A14），提供重试 */
+const loadFailed = ref(false);
+/** 加载时的表单基线：补丁 = 当前表单 vs 基线，只提交实际修改的字段（审查 A12） */
+const generalBaseline = ref<GeneralFormState | null>(null);
 /** 注册失败的全局快捷键（被其他程序占用） */
 const conflictKeys = ref<string[]>([]);
 
@@ -47,10 +52,11 @@ const recordingKey = ref<
 
 type ShortcutKey = keyof Shortcuts;
 
-const SHORTCUT_KEYS: { key: ShortcutKey; label: string }[] = [
-  { key: "toggleDrawing", label: t("settings.toggleDrawing") },
-  { key: "clearDrawing", label: t("settings.clearDrawing") },
-  { key: "togglePenetration", label: t("settings.togglePenetration") },
+// labelKey 保存 i18n key、模板实时翻译：语言切换后行标签同步更新（审查 A15）
+const SHORTCUT_KEYS: { key: ShortcutKey; labelKey: string }[] = [
+  { key: "toggleDrawing", labelKey: "settings.toggleDrawing" },
+  { key: "clearDrawing", labelKey: "settings.clearDrawing" },
+  { key: "togglePenetration", labelKey: "settings.togglePenetration" },
 ];
 
 const ALL_SHORTCUTS: ShortcutKey[] = [
@@ -65,25 +71,29 @@ function isI18nErrorKey(msg: string): boolean {
   return ERROR_I18N_KEYS.includes(msg);
 }
 
+/** 应用语言并同步窗口标题（收官审查 FE-6）：document.title 跟随界面语言；
+ * overlay 窗口的 <title>AkiMark</title> 不受影响（仅设置窗口本地化标题） */
+function applyLocale(l: "en" | "zh-CN") {
+  setLocale(l);
+  if (typeof document !== "undefined") {
+    document.title = t("settings.windowTitle");
+  }
+}
+
 // ---- 加载 ----
 /** shortcut-conflict 事件反注册函数（卸载时清理） */
 let unlistenConflict: (() => void) | null = null;
 /** 保存成功 Toast 定时器（重复保存时先清旧再设新） */
 let savedToastTimer: number | null = null;
+/** 卸载后守卫：异步加载/监听返回时组件可能已销毁，不得再写状态或留下监听 */
+let disposed = false;
 
-onMounted(async () => {
-  // 监听快捷键冲突广播（启动时注册失败 / 保存时被占用）
-  const { listen } = await import("@tauri-apps/api/event");
-  try {
-    unlistenConflict = await listen<string[]>("shortcut-conflict", (e) => {
-      conflictKeys.value = e.payload;
-    });
-  } catch (err) {
-    console.warn("[akimark] listen shortcut-conflict failed", err);
-  }
-
+async function loadSettings() {
+  loadFailed.value = false;
+  errorMsg.value = "";
   try {
     const cfg = await invoke<AppConfig>("get_config");
+    if (disposed) return;
     shortcuts.toggleDrawing = cfg.shortcuts.toggleDrawing;
     shortcuts.clearDrawing = cfg.shortcuts.clearDrawing;
     shortcuts.togglePenetration = cfg.shortcuts.togglePenetration;
@@ -95,14 +105,15 @@ onMounted(async () => {
     lineWidths.eraser = cfg.general.lineWidths.eraser;
     openSettingsOnStartup.value = cfg.general.openSettingsOnStartup;
     exportDir.value = cfg.general.exportDir ?? null;
-    // 常规设置表单回填：保存时原样回写，避免覆盖 config.json 中的值
+    // 常规设置表单回填 + 记录补丁基线（保存时只提交相对基线的改动）
     locale.value = cfg.general.locale;
     preserveDrawings.value = cfg.general.preserveDrawings;
     recentColors.value = cfg.general.recentColors ?? [];
+    generalBaseline.value = toFormState(cfg.general);
     // 应用已保存的界面语言：否则本窗口始终跟随系统语言，
     // 配置 locale=en 时 overlay 英文而设置窗口中文（i18n 只对 overlay 生效）
     if (cfg.general.locale === "en" || cfg.general.locale === "zh-CN") {
-      setLocale(cfg.general.locale);
+      applyLocale(cfg.general.locale);
     }
 
     try {
@@ -118,13 +129,37 @@ onMounted(async () => {
       /* 忽略 */
     }
   } catch (e) {
+    if (disposed) return;
     errorMsg.value = String(e);
+    // 加载失败：保持 loadFailed，禁止用默认表单静默覆盖既有配置
+    loadFailed.value = true;
   } finally {
-    loading.value = false;
+    if (!disposed) loading.value = false;
   }
+}
+
+onMounted(async () => {
+  // 监听快捷键冲突广播（启动时注册失败 / 保存时被占用）。
+  // 注册完成时组件可能已卸载（快速开关）：立即反注册，不泄漏监听。
+  const { listen } = await import("@tauri-apps/api/event");
+  try {
+    const unlisten = await listen<string[]>("shortcut-conflict", (e) => {
+      conflictKeys.value = e.payload;
+    });
+    if (disposed) {
+      unlisten();
+    } else {
+      unlistenConflict = unlisten;
+    }
+  } catch (err) {
+    console.warn("[akimark] listen shortcut-conflict failed", err);
+  }
+
+  await loadSettings();
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   unlistenConflict?.();
   unlistenConflict = null;
   if (savedToastTimer) {
@@ -262,32 +297,68 @@ async function save() {
   errorMsg.value = "";
   saving.value = true;
   try {
-    // 1. 常规设置（含 locale/preserveDrawings 表单实际值 + recentColors 透传）
-    await invoke("save_general", {
-      general: buildGeneralPayload({
-        locale: locale.value,
-        preserveDrawings: preserveDrawings.value,
-        lineWidths: { ...lineWidths },
-        defaultTool: defaultTool.value,
-        defaultColor: defaultColor.value,
-        boardDefault: boardDefault.value,
-        recentColors: recentColors.value,
-        openSettingsOnStartup: openSettingsOnStartup.value,
-        exportDir: exportDir.value,
-      }),
-    });
-    // 2. 快捷键：返回被占用的快捷键列表
-    const conflicts = await invoke<string[]>("save_shortcuts", {
-      shortcuts: { ...shortcuts },
-    });
-    if (conflicts.length > 0) {
-      const detail = conflicts.join(" / ");
-      errorMsg.value = `${t("settings.shortcutConflict")}: ${detail}`;
+    // 冻结提交快照（审查 A14）：一次保存使用同一份输入，后续 await 期间
+    // 的表单变化不混入；提交期间表单 inert 防编辑。
+    const currentForm: GeneralFormState = {
+      locale: locale.value,
+      preserveDrawings: preserveDrawings.value,
+      lineWidths: { ...lineWidths },
+      defaultTool: defaultTool.value,
+      defaultColor: defaultColor.value,
+      boardDefault: boardDefault.value,
+      recentColors: [...recentColors.value],
+      openSettingsOnStartup: openSettingsOnStartup.value,
+      exportDir: exportDir.value,
+    };
+    const shortcutsSnapshot: Shortcuts = { ...shortcuts };
+    const autostartTarget = autostart.value;
+
+    // 1. 常规设置：字段级补丁（只提交相对加载基线的改动；recentColors
+    //    不在补丁内，overlay 保存的最近颜色/绘制预设不会被旧表单覆盖，A12）
+    const failures: string[] = [];
+    try {
+      await invoke("save_general", {
+        patch: buildGeneralPatch(currentForm, generalBaseline.value),
+      });
+      // 成功后推进基线（收官审查 FE-2）：后续保存只提交相对最新落盘配置的
+      // 改动，否则每次保存都重放首次打开以来的全部旧差异；失败不推进
+      generalBaseline.value = currentForm;
+    } catch (e) {
+      console.warn("[akimark] save_general failed", e);
+      failures.push(`${t("settings.saveFailedGeneral")}: ${String(e)}`);
+    }
+    // 2. 快捷键：返回实际生效绑定 + 被占用的快捷键列表。
+    //    回填生效绑定（冲突回滚后的旧值才是真相，A01/A14）
+    let conflictDetail = "";
+    try {
+      const result = await invoke<SavedShortcuts>("save_shortcuts", {
+        shortcuts: shortcutsSnapshot,
+      });
+      shortcuts.toggleDrawing = result.effective.toggleDrawing;
+      shortcuts.clearDrawing = result.effective.clearDrawing;
+      shortcuts.togglePenetration = result.effective.togglePenetration;
+      if (result.conflicts.length > 0) {
+        conflictDetail = result.conflicts.join(" / ");
+      }
+    } catch (e) {
+      console.warn("[akimark] save_shortcuts failed", e);
+      failures.push(`${t("settings.saveFailedShortcuts")}: ${String(e)}`);
     }
     // 3. 自启动
-    await invoke("set_autostart", { enabled: autostart.value });
-    // 有快捷键冲突时不弹"已保存"（冲突即未完全生效，避免误导）
-    if (conflicts.length === 0) {
+    try {
+      await invoke("set_autostart", { enabled: autostartTarget });
+    } catch (e) {
+      console.warn("[akimark] set_autostart failed", e);
+      failures.push(`${t("settings.saveFailedAutostart")}: ${String(e)}`);
+    }
+    // 如实显示部分成功（审查 A14）：任一节失败或有冲突都不弹"已保存"
+    const messages = [...failures];
+    if (conflictDetail) {
+      messages.push(`${t("settings.shortcutConflict")}: ${conflictDetail}`);
+    }
+    if (messages.length > 0) {
+      errorMsg.value = messages.join(" / ");
+    } else {
       savedToast.value = true;
       if (savedToastTimer) window.clearTimeout(savedToastTimer);
       savedToastTimer = window.setTimeout(() => {
@@ -295,8 +366,6 @@ async function save() {
         savedToastTimer = null;
       }, TOAST_DURATION_MS);
     }
-  } catch (e) {
-    errorMsg.value = String(e);
   } finally {
     saving.value = false;
   }
@@ -311,7 +380,7 @@ async function save() {
       <h1 class="settings-title">{{ t("settings.title") }}</h1>
     </header>
 
-    <main v-if="!loading" class="settings-body">
+    <main v-if="!loading" class="settings-body" :inert="saving">
       <!-- 全局快捷键 -->
       <section class="section double-bezel">
         <h2 class="section-title">{{ t("settings.shortcuts") }}</h2>
@@ -320,9 +389,14 @@ async function save() {
           :key="item.key"
           class="shortcut-row"
           :class="{ recording: recordingKey === item.key }"
+          role="button"
+          tabindex="0"
+          :aria-label="t(item.labelKey)"
           @click="startRecording(item.key)"
+          @keydown.enter.prevent="startRecording(item.key)"
+          @keydown.space.prevent="startRecording(item.key)"
         >
-          <span class="shortcut-label">{{ item.label }}</span>
+          <span class="shortcut-label">{{ t(item.labelKey) }}</span>
           <span class="shortcut-value font-mono">
             {{ recordingKey === item.key ? "…" : shortcuts[item.key] }}
           </span>
@@ -340,7 +414,7 @@ async function save() {
           <select
             v-model="locale"
             class="lang-select"
-            @change="setLocale(locale as 'en' | 'zh-CN')"
+            @change="applyLocale(locale as 'en' | 'zh-CN')"
           >
             <option value="zh-CN">简体中文</option>
             <option value="en">English</option>
@@ -360,6 +434,7 @@ async function save() {
             :class="{ on: preserveDrawings }"
             role="switch"
             :aria-checked="preserveDrawings"
+            :aria-label="t('settings.preserveDrawings')"
             @click="preserveDrawings = !preserveDrawings"
           >
             <span class="switch-knob"></span>
@@ -379,6 +454,7 @@ async function save() {
             :class="{ on: autostart }"
             role="switch"
             :aria-checked="autostart"
+            :aria-label="t('settings.autostart')"
             @click="autostart = !autostart"
           >
             <span class="switch-knob"></span>
@@ -395,6 +471,7 @@ async function save() {
             :class="{ on: openSettingsOnStartup }"
             role="switch"
             :aria-checked="openSettingsOnStartup"
+            :aria-label="t('settings.openSettingsOnStartup')"
             @click="openSettingsOnStartup = !openSettingsOnStartup"
           >
             <span class="switch-knob"></span>
@@ -519,6 +596,13 @@ async function save() {
       <p v-if="errorMsg" class="error-text">
         {{ isI18nErrorKey(errorMsg) ? t(`settings.${errorMsg}`) : errorMsg }}
       </p>
+      <!-- 配置加载失败：禁止用默认表单静默保存，提供重试（审查 A14） -->
+      <div v-if="loadFailed" class="retry-row">
+        <p class="error-text">{{ t("settings.loadFailed") }}</p>
+        <button class="update-btn retry-btn" @click="loadSettings">
+          {{ t("settings.retry") }}
+        </button>
+      </div>
 
       <!-- 快捷键 / 功能一览 -->
       <section class="section double-bezel">
@@ -640,7 +724,11 @@ async function save() {
           {{ t("settings.saved") }}
         </span>
       </Transition>
-      <button class="primary-btn" :disabled="saving || loading" @click="save">
+      <button
+        class="primary-btn"
+        :disabled="saving || loading || loadFailed"
+        @click="save"
+      >
         {{ saving ? "…" : t("settings.save") }}
       </button>
     </footer>
@@ -843,7 +931,15 @@ async function save() {
 /* ---- 工具 / 颜色 ---- */
 .tool-row {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
+}
+/* 加载失败的重试行 */
+.retry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
 }
 .tool-chip {
   flex: 1;

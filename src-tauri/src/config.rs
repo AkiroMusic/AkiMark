@@ -122,6 +122,75 @@ pub struct AppConfig {
     pub general: GeneralConfig,
 }
 
+/// save_general 的字段级补丁：仅包含设置窗口实际修改的字段。
+/// None = 未提供（保留后端最新值）；recentColors 不在设置表单编辑，
+/// 永远不出现在补丁里，无关保存不会清空/回写它（修复 A12）。
+/// exportDir 用双层 Option 区分"未提供"（保留）与"显式 null"（清空回桌面）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GeneralPatch {
+    pub locale: Option<String>,
+    pub preserve_drawings: Option<bool>,
+    pub line_widths: Option<LineWidthsConfig>,
+    pub default_tool: Option<String>,
+    pub default_color: Option<String>,
+    pub board_default: Option<String>,
+    pub open_settings_on_startup: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub export_dir: Option<Option<String>>,
+}
+
+/// 区分"字段缺失"与"显式 null"：默认的 Option<Option<T>> 反序列化会把
+/// null 与缺失都折叠成 None；该包装把 null → Some(None)，缺失 → default None。
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+impl GeneralPatch {
+    /// 所有字段均未提供（补丁为空：本次保存没有任何常规设置改动）
+    pub fn is_empty(&self) -> bool {
+        self.locale.is_none()
+            && self.preserve_drawings.is_none()
+            && self.line_widths.is_none()
+            && self.default_tool.is_none()
+            && self.default_color.is_none()
+            && self.board_default.is_none()
+            && self.open_settings_on_startup.is_none()
+            && self.export_dir.is_none()
+    }
+
+    /// 把补丁合并到最新 GeneralConfig：仅覆盖提供的字段
+    pub fn apply(self, g: &mut GeneralConfig) {
+        if let Some(v) = self.locale {
+            g.locale = v;
+        }
+        if let Some(v) = self.preserve_drawings {
+            g.preserve_drawings = v;
+        }
+        if let Some(v) = self.line_widths {
+            g.line_widths = v;
+        }
+        if let Some(v) = self.default_tool {
+            g.default_tool = v;
+        }
+        if let Some(v) = self.default_color {
+            g.default_color = v;
+        }
+        if let Some(v) = self.board_default {
+            g.board_default = v;
+        }
+        if let Some(v) = self.open_settings_on_startup {
+            g.open_settings_on_startup = v;
+        }
+        if let Some(v) = self.export_dir {
+            g.export_dir = v;
+        }
+    }
+}
+
 /// 配置存取：JSON 文件，位于应用配置目录。
 pub fn config_path(app: &tauri::AppHandle) -> AppResult<std::path::PathBuf> {
     let dir = app.path().app_config_dir()?;
@@ -418,5 +487,46 @@ mod tests {
         assert_eq!(cfg.general.board_default, "white");
         assert_eq!(cfg.general.locale, "zh-CN");
         assert_eq!(cfg.general.recent_colors, vec!["#abc"]);
+    }
+
+    #[test]
+    fn general_patch_preserves_unprovided_fields() {
+        // 补丁只改 locale：其余字段（含 recentColors）保留后端最新值（A12）
+        let mut g = GeneralConfig {
+            default_color: "#123456".into(),
+            recent_colors: vec!["#abcdef".into()],
+            ..GeneralConfig::default()
+        };
+        let patch: GeneralPatch = serde_json::from_str(r#"{"locale":"en"}"#).unwrap();
+        patch.apply(&mut g);
+        assert_eq!(g.locale, "en");
+        assert_eq!(g.default_color, "#123456");
+        assert_eq!(g.recent_colors, vec!["#abcdef"]);
+        assert_eq!(g.export_dir, None);
+    }
+
+    #[test]
+    fn general_patch_distinguishes_missing_and_null_export_dir() {
+        // 缺失 → 保留；显式 null → 清空（双层 Option 语义）
+        let mut g = GeneralConfig {
+            export_dir: Some("D:/shots".into()),
+            ..GeneralConfig::default()
+        };
+        let keep: GeneralPatch = serde_json::from_str(r#"{"locale":"en"}"#).unwrap();
+        keep.apply(&mut g);
+        assert_eq!(g.export_dir, Some("D:/shots".into()));
+
+        let clear: GeneralPatch =
+            serde_json::from_str::<GeneralPatch>(r#"{"exportDir":null}"#).unwrap();
+        clear.apply(&mut g);
+        assert_eq!(g.export_dir, None);
+    }
+
+    #[test]
+    fn general_patch_is_empty_detects_no_changes() {
+        let empty: GeneralPatch = serde_json::from_str("{}").unwrap();
+        assert!(empty.is_empty());
+        let non_empty: GeneralPatch = serde_json::from_str(r#"{"boardDefault":"black"}"#).unwrap();
+        assert!(!non_empty.is_empty());
     }
 }

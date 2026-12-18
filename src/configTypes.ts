@@ -41,3 +41,22 @@ export interface AppConfig {
   shortcuts: Shortcuts;
   general: GeneralConfig;
 }
+
+/** save_general 载荷：字段级补丁，仅包含设置窗口实际修改的字段。
+ * recentColors 不在设置表单编辑，永远不出现在补丁里（审查 A12）。 */
+export interface GeneralPatch {
+  locale?: string;
+  preserveDrawings?: boolean;
+  lineWidths?: LineWidthsConfig;
+  defaultTool?: GeneralConfig["defaultTool"];
+  defaultColor?: string;
+  boardDefault?: "white" | "black";
+  openSettingsOnStartup?: boolean;
+  exportDir?: string | null;
+}
+
+/** save_shortcuts 返回：实际生效的绑定 + 注册失败的键（被其他程序占用） */
+export interface SavedShortcuts {
+  effective: Shortcuts;
+  conflicts: string[];
+}

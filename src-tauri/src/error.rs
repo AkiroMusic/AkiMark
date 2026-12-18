@@ -42,6 +42,9 @@ pub enum AppError {
     /// 导出 payload 超过上限（base64 字符串过大，通常是异常/恶意调用）
     #[error("导出数据过大（上限 {0} 字节）")]
     ExportTooLarge(usize),
+    /// 图片解码后尺寸超预算（防御解压炸弹：小体积压缩包声明超大 IHDR）
+    #[error("图片尺寸超限: {0}×{1} 像素")]
+    ImageDimensionsTooLarge(u32, u32),
     /// 导出目录非法（含 `..` 组件或指向已有文件）
     #[error("无效的导出目录: {0}")]
     InvalidExportDir(String),
@@ -82,6 +85,9 @@ impl AppError {
             }
             AppError::InvalidExportData => "Invalid export data".into(),
             AppError::ExportTooLarge(n) => format!("Export data too large (limit {n} bytes)"),
+            AppError::ImageDimensionsTooLarge(w, h) => {
+                format!("Image dimensions exceed the limit: {w}×{h} pixels")
+            }
             AppError::InvalidExportDir(d) => format!("Invalid export folder: {d}"),
             AppError::InvalidTool(t) => format!("Invalid tool: {t}"),
             AppError::InvalidColor(c) => format!("Invalid color: {c}"),
