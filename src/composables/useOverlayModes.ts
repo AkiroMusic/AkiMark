@@ -10,6 +10,8 @@ import {
 import { BOARD_COLORS, SPOTLIGHT, ZOOM_LEVELS } from "../constants/tools";
 import type { Point } from "./drawingTypes";
 import type { useDrawing } from "./useDrawing";
+import type { OverlaySession } from "./useOverlaySession";
+import type { OverlayModeEvent, OverlayStatus } from "./overlayEvents";
 
 /**
  * 覆盖层模式状态机（板书/缩放/聚光灯/穿透/工具栏）：
@@ -19,13 +21,22 @@ import type { useDrawing } from "./useDrawing";
  * 完成后切换才算完成）；失败语义分野：togglePenetration（X 键）路径回滚
  * isPenetrating 并 toast，其余路径仅 console.warn（以后端为准，前端不盲目回滚），
  * 板书标志 IPC 失败时回滚 boardMode（见 runEffects 的 setBoardActive 分支）。
+ *
+ * 后端权威状态（审查 A03）：转换命令返回 OverlayStatus、模式事件携带
+ * OverlayStatus——applyStatus 按 revision 单调性丢弃迟到旧值；任何退出穿透
+ * 失败先 get_overlay_status 重新同步真实状态，不再盲目取反乐观值
+ *（Space 失败后"后端穿透 ∧ 前端非穿透"的分裂已消除）。
+ *
+ * 输入锁（审查 A02）：由 deps.session 的租约派生——截屏/过渡窗口通过
+ * tryAcquire 加锁，finally 只释放自己的租约；dispatch 入口自检
+ * session.uiLocked（八轮审查的第二道门保留）。
  */
 export function useOverlayModes(deps: {
   drawing: ReturnType<typeof useDrawing>;
   showToast: (text: string, duration?: number) => void;
   t: (key: string) => string;
-  /** 截屏导出期间锁定输入的读写口 */
-  uiLocked: { get: () => boolean; set: (v: boolean) => void };
+  /** 会话边界 + 输入锁所有权（uiLocked 为派生只读计算） */
+  session: OverlaySession;
   /** 缩放开启前收起未提交的文字输入框 */
   textEditing: Ref<{
     x: number;
@@ -33,6 +44,8 @@ export function useOverlayModes(deps: {
     value: string;
     anchor: Point | null;
   } | null>;
+  /** 截屏前提交未完成的文字（不再静默丢弃，审查 A02/A04）；无则跳过 */
+  commitText?: () => void;
   boardDefault: Ref<"white" | "black">;
   /** 缩放视觉原点在笔画进行中锁定为冻结锚点（与逆映射同源） */
   strokeActive: Ref<boolean>;
@@ -51,6 +64,9 @@ export function useOverlayModes(deps: {
   const zoomBg = ref<string | null>(null);
   /** 本次笔画按下时刻的光标位置：捕获空间逆映射基准（笔画中途不随鼠标移动） */
   const zoomAnchor = ref<Point | null>(null);
+
+  /** 已接受的最大后端状态版本：更小的 revision 是迟到旧值，直接丢弃 */
+  let lastStatusRevision = -1;
 
   /** 替换缩放底图并释放旧 Blob URL（base64 data URL 会让数十 MB 字符串常驻内存） */
   function setZoomBg(next: string | null) {
@@ -74,6 +90,39 @@ export function useOverlayModes(deps: {
     spotlight.value = s.spotlight;
     isPenetrating.value = s.penetrating;
     showToolbar.value = s.toolbarVisible;
+  }
+
+  /**
+   * 应用后端权威状态。revision 单调：更小的值是迟到旧事件/旧响应，丢弃。
+   * 只同步穿透真值与互斥清零，不触碰工具栏可见性等"前端意图"状态——
+   * 工具栏归属各 effect / 事件分支处理，避免旧响应覆盖新操作。
+   */
+  function applyStatus(status: OverlayStatus): boolean {
+    if (status.revision < lastStatusRevision) {
+      console.info("[mode] stale backend status ignored", status.revision);
+      return false;
+    }
+    lastStatusRevision = status.revision;
+    const penetrating = status.mode === "penetration";
+    isPenetrating.value = penetrating;
+    if (penetrating) {
+      // 穿透与缩放互斥：进入穿透时同步退出缩放（聚光灯可随穿透保留）
+      zoom.value = 0;
+      zoomAnchor.value = null;
+    }
+    return true;
+  }
+
+  /** 失败/无 op 后的权威重同步：get_overlay_status 拿真实状态 */
+  async function resyncFromBackend(): Promise<boolean> {
+    try {
+      const status = await invoke<OverlayStatus>("get_overlay_status");
+      applyStatus(status);
+      return true;
+    } catch (err) {
+      console.warn("[akimark] get_overlay_status failed", err);
+      return false;
+    }
   }
 
   /**
@@ -120,13 +169,13 @@ export function useOverlayModes(deps: {
               ? "enter_penetration_mode"
               : "exit_penetration_mode";
           try {
-            await invoke(cmd);
+            const status = await invoke<OverlayStatus>(cmd);
+            // 权威状态同步（revision 单调判定在 applyStatus 内）
+            applyStatus(status);
             // await 后提交也受 revision 约束（六轮审查 P2-01）：过期 dispatch
             // 的成功收尾不得覆盖新操作的 UI 状态（穿透态 Space×2：第一次的
             // 迟到返回会把第二次切好的工具栏重新显示）。
             // 进入穿透：工具栏隐藏（穿透中不可交互）；退出穿透：工具栏恢复。
-            // 此前共用分支无条件隐藏、退出依赖后端 drawing-return 事件恢复，
-            // 事件与 IPC resolve 的顺序竞争会把工具栏留在隐藏态。
             if (!isCurrent || isCurrent()) {
               showToolbar.value = fx.type === "invokeExitPenetration";
               exitPenetrationOk = fx.type === "invokeExitPenetration";
@@ -134,10 +183,19 @@ export function useOverlayModes(deps: {
           } catch (err) {
             exitPenetrationOk = false;
             console.warn(`[akimark] ${cmd} failed`, err);
-            // 过期 dispatch 不回滚：新操作已接管状态，回滚是二次破坏
+            // 先按后端真实状态重新同步（审查 A03）：no-op/失败后端可能仍是
+            // 穿透态——盲目取反乐观值会造成前后端分裂。resync 成功则前端
+            // 与后端一致；resync 也失败才退回 best-effort 回滚。
+            const synced = await resyncFromBackend();
+            if ((!isCurrent || isCurrent()) && isPenetrating.value) {
+              // 后端确认仍在穿透：Space/Zoom 前置退出乐观显示的工具栏
+              // 必须随权威状态隐藏
+              showToolbar.value = false;
+            }
             if (penetrationAwaited && (!isCurrent || isCurrent())) {
-              // 回滚乐观翻转，避免 UI 与后端穿透状态不一致
-              isPenetrating.value = !isPenetrating.value;
+              if (!synced) {
+                isPenetrating.value = !isPenetrating.value;
+              }
               deps.showToast(deps.t("action.penetrationFailed"));
             }
           }
@@ -147,7 +205,10 @@ export function useOverlayModes(deps: {
           // await：板书标志经后端确认后板书才算切换完成（否则紧随其后的
           // 全局穿透热键可能读到未更新的标志而绕过板书保护）
           try {
-            await invoke("set_board_active", { active: fx.active });
+            const status = await invoke<OverlayStatus>("set_board_active", {
+              active: fx.active,
+            });
+            applyStatus(status);
           } catch (err) {
             console.warn("[akimark] set_board_active failed", err);
             // 过期 dispatch 不回滚（同上）；IPC 失败：回滚 boardMode 与
@@ -161,7 +222,11 @@ export function useOverlayModes(deps: {
                 prev.board === "none" ? null : BOARD_COLORS[prev.board],
               );
               if (exitPenetrationOk === false) {
-                isPenetrating.value = prev.penetrating;
+                // 后端确认仍是穿透：以 resync 的权威值为准（失败时保守回滚）
+                const synced = await resyncFromBackend();
+                if (!synced) {
+                  isPenetrating.value = prev.penetrating;
+                }
                 showToolbar.value = prev.toolbarVisible;
               }
             }
@@ -193,9 +258,9 @@ export function useOverlayModes(deps: {
   async function dispatch(action: ModeAction) {
     // 输入锁自检（八轮审查）：uiLocked 期间拒绝新 dispatch。组件 onKeyDown
     // 的检查是第一道门（真实按键路径），这里是第二道——绕过组件直调
-    // （测试/未来入口）也无法穿透锁。transitionLock 场景（下方 set(true)
+    // （测试/未来入口）也无法穿透锁。transitionLock 场景（下方加锁
     // 之后）任何并发 dispatch 同样被拒，与组件拦截语义一致。
-    if (deps.uiLocked.get()) return;
+    if (deps.session.uiLocked.value) return;
     // revision 守卫（五轮审查 P2-01）：并发 dispatch 在 await 点交错时，
     // 被更新的 dispatch 取代的旧操作不得继续提交副作用或回滚——否则
     // "穿透态连按 B×2"会让旧 dispatch 在恢复执行后把板书标志重新打开
@@ -208,10 +273,10 @@ export function useOverlayModes(deps: {
     // 会误走 invokeExitAnnotation 退出整个标注（QA Hidden 现象根因）。
     // 在第一个 effect 之前锁输入，整个转换结束后释放。
     const transitionLock = action.type === "toggleZoom" && prev.penetrating;
+    const lease = transitionLock ? deps.session.tryAcquire("transition") : null;
     const { state, effects } = applyModeAction(prev, action, {
       boardDefault: deps.boardDefault.value,
     });
-    if (transitionLock) deps.uiLocked.set(true);
     try {
       writeBack(state);
       await runEffects(
@@ -221,36 +286,44 @@ export function useOverlayModes(deps: {
         () => revision === dispatchRevision,
       );
     } finally {
-      // 复位不依赖 captureZoomBackground 的 finally：revision 失效提前
-      // return、capture 被拒等任何早退路径都经过本 finally，锁必然复位
-      if (transitionLock) deps.uiLocked.set(false);
+      // 只释放本 dispatch 的过渡锁租约：会话失效（invalidate）已把租约
+      // 连同状态一起清理，任何早退路径都经过本 finally，锁必然复位
+      lease?.release();
     }
   }
 
   /**
-   * 开启缩放的截屏流程：提交在途笔画 → 隐藏 UI → capture → Blob URL → 置倍率。
-   * isCurrent（六轮审查 P2-02）：capture 在途期间本 dispatch 可能已过期或
-   * 延迟的穿透事件已把 isPenetrating 置 true——两种情况都不再提交 zoom/底图
-   *（否则穿透 ∧ 缩放并存）；uiLocked 仍必须在 finally 复位。
+   * 开启缩放的截屏流程：提交在途笔画/文字 → 隐藏 UI → capture → Blob URL →
+   * 置倍率。isCurrent（六轮审查 P2-02）：capture 在途期间本 dispatch 可能已
+   * 过期或延迟的穿透事件已把 isPenetrating 置 true——两种情况都不再提交
+   * zoom/底图（否则穿透 ∧ 缩放并存）；租约在 finally 释放（锁派生自租约，
+   * 不存在"旧 finally 关掉新锁"）。
    */
   async function captureZoomBackground(isCurrent?: () => boolean) {
-    // 统一入口提交在途笔画：renderTo 只渲染已提交 history，未提交笔画
-    // 会缺席缩放底图；此前只有键盘 M/Z 路径做了提交，工具栏按钮没有
+    const lease = deps.session.tryAcquire("zoomCapture");
+    if (!lease) return;
+
+    // 统一入口提交在途笔画与未完成文字：renderTo 只渲染已提交 history，
+    // 未提交内容会缺席缩放底图；此前只有键盘 M/Z 路径做了提交，工具栏
+    // 按钮没有；文字输入框此前被静默丢弃（审查 A02/A04）
     deps.beforeCapture?.();
+    deps.commitText?.();
 
     const prevToolbar = showToolbar.value;
     showToolbar.value = false;
     deps.textEditing.value = null;
 
-    deps.uiLocked.set(true);
     await new Promise((r) => requestAnimationFrame(() => r(null)));
 
     try {
       const base64 = await invoke<string>("capture_screen");
-      // 过期 dispatch 或截屏期间已进入穿透（延迟事件已把 isPenetrating
-      // 置 true）：不提交 zoom 与底图（底图 Blob 在 setZoomBg 前未创建，
-      // 此处直接放弃，无资源泄漏）
-      const stale = (isCurrent && !isCurrent()) || isPenetrating.value;
+      // 过期 dispatch / 会话失效 / 截屏期间已进入穿透（延迟事件已把
+      // isPenetrating 置 true）：不提交 zoom 与底图（底图 Blob 在 setZoomBg
+      // 前未创建，此处直接放弃，无资源泄漏）
+      const stale =
+        (isCurrent && !isCurrent()) ||
+        !lease.isCurrent() ||
+        isPenetrating.value;
       if (stale) return;
       // base64 → Blob URL：data URL 会把整屏 PNG 的 base64 字符串常驻内存
       //（4K/8K 下数十 MB），Blob URL 只持解码位图且可及时 revoke
@@ -268,11 +341,11 @@ export function useOverlayModes(deps: {
         deps.showToast(deps.t("action.captureFailed"));
       }
     } finally {
-      deps.uiLocked.set(false);
+      lease.release();
       // 工具栏恢复仅当前 dispatch 有效：过期时恢复 prevToolbar 会覆盖
       // 新操作已写入的工具栏状态。恢复值还须尊重穿透状态——穿透事件
-      // 不改变 revision，截屏在途期间的穿透切换（rAF 等待在模式锁外，
-      // 租约未建立）已把工具栏同步为隐藏，迟到的恢复不得重新显示
+      // 不改变 dispatch revision，截屏在途期间的穿透切换（rAF 等待在模式
+      // 锁外，租约未建立）已把工具栏同步为隐藏，迟到的恢复不得重新显示
       //（七轮审查 P2-01）
       if (!isCurrent || isCurrent()) {
         showToolbar.value = isPenetrating.value ? false : prevToolbar;
@@ -280,18 +353,22 @@ export function useOverlayModes(deps: {
     }
   }
 
-  /** 空格切换工具栏：焦点在工具栏按钮上时先释放（防按钮原生 Space 激活抢占） */
-  function toggleToolbarWithSpace() {
+  /** 空格切换工具栏：焦点在工具栏按钮上时先释放（防按钮原生 Space 激活抢占）。
+   * 返回 dispatch Promise：调用方/测试可等待切换真正完成（审查 A03）。 */
+  function toggleToolbarWithSpace(): Promise<void> {
     const active = document.activeElement as HTMLElement | null;
     if (active?.closest("[data-toolbar]")) active.blur();
-    void dispatch({ type: "toggleToolbar" });
+    return dispatch({ type: "toggleToolbar" });
   }
 
   /**
    * 滚轮：聚光灯开启时调半径；否则缩放开启时调倍率。
-   * Vue 模板对 wheel 默认 passive，preventDefault 需非 passive 监听（组件层负责）。
+   * 输入锁/文字输入期间忽略（审查 A05）：截屏流程与文字编辑期间改变
+   * 倍率会使冻结锚点与视觉原点错位。Vue 模板对 wheel 默认 passive，
+   * preventDefault 需非 passive 监听（组件层负责）。
    */
   function onWheel(e: WheelEvent) {
+    if (deps.session.uiLocked.value || deps.textEditing.value) return;
     if (spotlight.value) {
       e.preventDefault();
       spotlightRadius.value = Math.min(
@@ -324,37 +401,52 @@ export function useOverlayModes(deps: {
 
   /** 复位叠加态（随清屏与模式切换一起重置），板书/缩放/聚光灯全部退回 */
   function resetModes() {
-    // 先失效在途 dispatch 再复位状态（clear-drawing / drawing / hidden
-    // 事件三个入口共享本函数）
+    // 先失效在途 dispatch + 会话租约（clear-drawing / drawing / hidden
+    // 事件三个入口共享本函数），再复位状态
     invalidatePendingDispatches();
+    deps.session.invalidate();
     boardMode.value = "none";
     deps.drawing.setBlurBaseColor(null);
     zoom.value = 0;
     setZoomBg(null);
     zoomAnchor.value = null;
     spotlight.value = false;
-    // 板书已退出：穿透恢复可用（后端同步）
-    void invoke("set_board_active", { active: false }).catch((err) => {
-      console.warn("[akimark] set_board_active failed", err);
-    });
+    // 板书已退出：穿透恢复可用（后端同步）。返回的权威状态一并采纳
+    void invoke<OverlayStatus>("set_board_active", { active: false })
+      .then((status) => applyStatus(status))
+      .catch((err) => {
+        console.warn("[akimark] set_board_active failed", err);
+      });
   }
 
-  /** 后端 overlay-mode-changed 事件的穿透分支：UI 同步（含退出缩放的互斥） */
-  function syncPenetrationFromBackend(penetrating: boolean) {
-    isPenetrating.value = penetrating;
-    showToolbar.value = !penetrating;
-    if (penetrating) {
-      // 穿透与缩放互斥：全局热键切入穿透时同步退出缩放（聚光灯可随穿透保留）
-      zoom.value = 0;
-      zoomAnchor.value = null;
+  /**
+   * 后端 overlay-mode-changed 事件的统一入口：先按 revision 采纳权威状态
+   *（迟到旧事件直接丢弃），再按 kind 恢复工具栏可见性。
+   * 画布清理等组件级工作由 DrawingOverlay 的事件分支处理。
+   */
+  function applyModeEvent(event: OverlayModeEvent) {
+    if (!applyStatus(event.status)) return;
+    switch (event.kind) {
+      case "drawing-return":
+        // 从穿透切回绘制：工具栏恢复（组件层负责画布尺寸重设）
+        showToolbar.value = true;
+        break;
+      case "drawing":
+        // 正常激活的 UI 收尾在组件层的 rAF 分支（清画布/显示工具栏）
+        break;
+      case "penetration":
+      case "hidden":
+        showToolbar.value = false;
+        break;
     }
   }
 
-  /** 卸载清理：先失效在途 dispatch（卸载后恢复执行的截屏流程不得再创建
-   * Blob URL——组件已销毁，无人再做第二次释放；HMR/WebView 重载场景），
-   * 再释放缩放底图 Blob URL（七轮审查 P3） */
+  /** 卸载清理：先失效在途 dispatch 与全部租约（卸载后恢复执行的截屏流程
+   * 不得再创建 Blob URL——组件已销毁，无人再做第二次释放；HMR/WebView
+   * 重载场景），再释放缩放底图 Blob URL（七轮审查 P3） */
   function dispose() {
     invalidatePendingDispatches();
+    deps.session.invalidate();
     setZoomBg(null);
   }
 
@@ -382,14 +474,18 @@ export function useOverlayModes(deps: {
     // 工具栏仍渲染（乐观 showToolbar=true），Exit 点击不得绕过锁触发
     // exit_drawing——该路径与 QA Hidden 同根，仅触发设备不同
     exitAnnotation: () => {
-      if (deps.uiLocked.get()) return;
+      if (deps.session.uiLocked.value) return;
       invalidatePendingDispatches();
       return runEffects([{ type: "invokeExitAnnotation" }], false);
     },
     toggleToolbarWithSpace,
     onWheel,
     resetModes,
-    syncPenetrationFromBackend,
+    /** 后端模式事件入口（版本化 OverlayModeEvent） */
+    applyModeEvent,
+    /** 已接受的最大后端状态版本：DrawingOverlay 的 drawing rAF 收尾守卫用
+     * （收官审查 FE-5——事件与 rAF 之间被采纳的更新状态不得被迟到收尾覆盖） */
+    acceptedRevision: () => lastStatusRevision,
     dispose,
   };
 }

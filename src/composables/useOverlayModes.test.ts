@@ -9,7 +9,9 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import { invoke } from "@tauri-apps/api/core";
 import { useOverlayModes } from "./useOverlayModes";
+import { useOverlaySession } from "./useOverlaySession";
 import { BOARD_COLORS } from "../constants/tools";
+import type { OverlayModeEvent } from "./overlayEvents";
 import type { useDrawing } from "./useDrawing";
 import type { Ref } from "vue";
 
@@ -22,13 +24,43 @@ type TextEditing = Ref<{
   anchor: { x: number; y: number } | null;
 } | null>;
 
+/** 测试用事件构造：revision 单调递增（模拟后端真实行为） */
+let eventRevision = 0;
+function modeEvent(
+  kind: OverlayModeEvent["kind"],
+  mode: OverlayModeEvent["status"]["mode"],
+): OverlayModeEvent {
+  return {
+    kind,
+    status: {
+      mode,
+      boardActive: false,
+      revision: ++eventRevision,
+      sessionId: 0,
+    },
+  };
+}
+
+/** 测试用后端状态快照：revision 单调递增（模拟真实后端行为） */
+let backendRevision = 0;
+function backendStatus(
+  mode: "hidden" | "drawing" | "penetration",
+): OverlayModeEvent["status"] {
+  return {
+    mode,
+    boardActive: false,
+    revision: ++backendRevision,
+    sessionId: 0,
+  };
+}
+
 function setup(overrides: { beforeCapture?: () => void } = {}) {
   const drawing = {
     setBlurBaseColor: vi.fn(),
   } as unknown as ReturnType<typeof useDrawing>;
   const showToast = vi.fn();
   const t = (key: string) => key;
-  const uiLocked = { value: false };
+  const session = useOverlaySession();
   const textEditing: TextEditing = ref(null);
   const boardDefault = ref<"white" | "black">("white");
   const strokeActive = ref(false);
@@ -36,42 +68,58 @@ function setup(overrides: { beforeCapture?: () => void } = {}) {
     drawing,
     showToast,
     t,
-    uiLocked: {
-      get: () => uiLocked.value,
-      set: (v: boolean) => {
-        uiLocked.value = v;
-      },
-    },
+    session,
     textEditing,
     boardDefault,
     strokeActive,
     ...overrides,
   });
-  return { modes, showToast, uiLocked, drawing };
+  return {
+    modes,
+    showToast,
+    uiLocked: session.uiLocked,
+    session,
+    drawing,
+    textEditing,
+  };
 }
 
-/** 把 invoke 变成可控延迟：cmd → 手动 resolve 的 Promise */
+/** 把 invoke 变成可控延迟：cmd → 手动 resolve 的 Promise。
+ * 释放值按命令给合法载荷：模式命令返回真实状态（applyStatus 需要合法
+ * OverlayStatus），capture 返回有效 base64（atob 可解码）。 */
 function holdInvoke(...cmds: string[]) {
-  const resolvers: Array<(v: unknown) => void> = [];
+  const resolvers: Array<() => void> = [];
   invokeMock.mockImplementation((cmd: string) => {
     if (cmds.includes(cmd)) {
       return new Promise((resolve) => {
-        resolvers.push(resolve);
+        resolvers.push(() =>
+          resolve(
+            cmd === "capture_screen" ? "c2NyZWVu" : backendStatus("drawing"),
+          ),
+        );
       });
     }
-    return Promise.resolve({});
+    return Promise.resolve(backendStatus("drawing"));
   });
   return {
     resolvers,
     releaseAll() {
-      while (resolvers.length) resolvers.shift()?.(undefined);
+      while (resolvers.length) resolvers.shift()?.();
     },
   };
 }
 
 beforeEach(() => {
+  backendRevision = 0;
+  eventRevision = 0;
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async () => ({}));
+  // 默认后端语义：转换命令返回真实状态快照（applyStatus 需要合法
+  // OverlayStatus）；capture 返回有效 base64
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === "enter_penetration_mode") return backendStatus("penetration");
+    if (cmd === "capture_screen") return "c2NyZWVu";
+    return backendStatus("drawing");
+  });
   vi.useFakeTimers();
   // captureZoomBackground 等一帧再截屏：fake timers 不含 rAF，
   // 同步执行让该 await 立即完成（生产语义不受影响）
@@ -135,7 +183,7 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
     invokeMock.mockImplementation((cmd: string) => {
       if (cmd === "exit_penetration_mode") {
         return new Promise((resolve) => {
-          setTimeout(() => resolve({}), 100);
+          setTimeout(() => resolve(backendStatus("drawing")), 100);
         });
       }
       if (cmd === "capture_screen") {
@@ -146,7 +194,7 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
           }, 50);
         });
       }
-      return Promise.resolve({});
+      return Promise.resolve(backendStatus("drawing"));
     });
 
     const zoomPromise = modes.toggleZoom();
@@ -179,7 +227,7 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
     invokeMock.mockImplementation((cmd: string) =>
       cmd === "enter_penetration_mode"
         ? Promise.reject(new Error("os failed"))
-        : Promise.resolve({}),
+        : Promise.resolve(backendStatus("drawing")),
     );
     const { modes, showToast } = setup();
     await modes.togglePenetration();
@@ -192,7 +240,7 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
     invokeMock.mockImplementation((cmd: string) =>
       cmd === "set_board_active" && failBoard
         ? Promise.reject(new Error("ipc failed"))
-        : Promise.resolve({}),
+        : Promise.resolve(backendStatus("drawing")),
     );
     const { modes, drawing } = setup();
     await modes.cycleBoard(); // IPC 成功：进入板书
@@ -212,11 +260,19 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
   it("穿透中开板书且退出穿透+置位双失败：板书与穿透 UI 全部回滚（四轮审查 P2-01）", async () => {
     // 后端语义：退出穿透失败时 set_board_active 拒绝置位 → 二者同败，
     // 后端仍是穿透态 → 前端除板书外还要恢复 isPenetrating / showToolbar
-    invokeMock.mockImplementation((cmd: string) =>
-      cmd === "exit_penetration_mode" || cmd === "set_board_active"
-        ? Promise.reject(new Error("os failed"))
-        : Promise.resolve({}),
-    );
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "exit_penetration_mode" || cmd === "set_board_active") {
+        return Promise.reject(new Error("os failed"));
+      }
+      if (cmd === "enter_penetration_mode") {
+        return Promise.resolve(backendStatus("penetration"));
+      }
+      // resync 的权威状态：退出穿透失败 → 后端仍是穿透态
+      if (cmd === "get_overlay_status") {
+        return Promise.resolve(backendStatus("penetration"));
+      }
+      return Promise.resolve(backendStatus("drawing"));
+    });
     const { modes, drawing } = setup();
     await modes.togglePenetration(); // 进入穿透成功
     expect(modes.isPenetrating.value).toBe(true);
@@ -319,13 +375,13 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
     invokeMock.mockImplementation((cmd: string) =>
       cmd === "capture_screen"
         ? new Promise((resolve) => setTimeout(() => resolve("c2NyZWVu"), 50))
-        : Promise.resolve({}),
+        : Promise.resolve(backendStatus("drawing")),
     );
     void modes.toggleZoom(); // 开启缩放：进入截屏流程
     await vi.advanceTimersByTimeAsync(0); // rAF 同步桩：截屏 IPC 已在途
     expect(invokeMock).toHaveBeenCalledWith("capture_screen");
     // 截屏在途：延迟送达的穿透事件把穿透置 true、缩放清零
-    modes.syncPenetrationFromBackend(true);
+    modes.applyModeEvent(modeEvent("penetration", "penetration"));
     expect(modes.zoom.value).toBe(0);
     expect(modes.isPenetrating.value).toBe(true);
     // 截图返回：旧流程不得重开 zoom（否则穿透 ∧ 缩放并存）
@@ -346,12 +402,12 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
         ? new Promise((_, reject) =>
             setTimeout(() => reject(new Error("InvalidState")), 50),
           )
-        : Promise.resolve({}),
+        : Promise.resolve(backendStatus("drawing")),
     );
     void modes.toggleZoom(); // 进入截屏流程：工具栏隐藏、uiLocked
     await vi.advanceTimersByTimeAsync(0); // rAF 同步桩：capture 在途
     // 截屏在途：穿透事件先到（后端 X 已进入穿透）
-    modes.syncPenetrationFromBackend(true);
+    modes.applyModeEvent(modeEvent("penetration", "penetration"));
     expect(modes.showToolbar.value).toBe(false);
     expect(modes.zoom.value).toBe(0);
     // 截图返回失败：finally 不得把工具栏恢复为 prevToolbar=true 覆盖穿透
@@ -389,11 +445,11 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
       (cmd: string) =>
         new Promise((resolve) => {
           if (cmd === "exit_penetration_mode") {
-            releaseExit = () => resolve({});
+            releaseExit = () => resolve(backendStatus("drawing"));
           } else if (cmd === "capture_screen") {
             setTimeout(() => resolve("c2NyZWVu"), 50);
           } else {
-            resolve({});
+            resolve(backendStatus("drawing"));
           }
         }),
     );
@@ -420,7 +476,7 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
     invokeMock.mockImplementation((cmd: string) =>
       cmd === "capture_screen"
         ? new Promise((resolve) => setTimeout(() => resolve("c2NyZWVu"), 20))
-        : Promise.resolve({}),
+        : Promise.resolve(backendStatus("drawing")),
     );
     const zoom = modes.toggleZoom();
     await Promise.resolve();
@@ -434,6 +490,116 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
     expect(modes.zoom.value).toBe(2);
   });
 
+  it("A03: Space 退出穿透失败 → 权威重同步保持穿透态，不产生前后端分裂", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "enter_penetration_mode") {
+        return Promise.resolve({
+          mode: "penetration",
+          boardActive: false,
+          revision: 1,
+          sessionId: 0,
+        });
+      }
+      if (cmd === "exit_penetration_mode") {
+        return Promise.reject(new Error("os failed"));
+      }
+      if (cmd === "get_overlay_status") {
+        return Promise.resolve({
+          mode: "penetration",
+          boardActive: false,
+          revision: 2,
+          sessionId: 0,
+        });
+      }
+      return Promise.resolve(backendStatus("drawing"));
+    });
+    const { modes } = setup();
+    await modes.togglePenetration(); // 进入穿透成功
+    expect(modes.isPenetrating.value).toBe(true);
+    invokeMock.mockClear();
+    // Space：乐观写非穿透 → exit IPC 失败 → resync 拿到后端真实穿透态
+    await modes.toggleToolbarWithSpace();
+    expect(modes.isPenetrating.value).toBe(true);
+    expect(modes.showToolbar.value).toBe(false);
+  });
+
+  it("A03: 迟到的旧事件（更小 revision）不覆盖新状态", () => {
+    const { modes } = setup();
+    modes.applyModeEvent(modeEvent("penetration", "penetration"));
+    expect(modes.isPenetrating.value).toBe(true);
+    // 旧事件（revision 更小）被丢弃：不得把穿透态覆盖回绘制
+    modes.applyModeEvent({
+      kind: "drawing-return",
+      status: {
+        mode: "drawing",
+        boardActive: false,
+        revision: 0,
+        sessionId: 0,
+      },
+    });
+    expect(modes.isPenetrating.value).toBe(true);
+    // 更新的 drawing-return 事件正常生效
+    const { modes: modes2 } = setup();
+    modes2.applyModeEvent(modeEvent("penetration", "penetration"));
+    modes2.applyModeEvent(modeEvent("drawing-return", "drawing"));
+    expect(modes2.isPenetrating.value).toBe(false);
+    expect(modes2.showToolbar.value).toBe(true);
+  });
+
+  it("acceptedRevision 暴露已接受的最大状态版本（收官审查 FE-5 暴露面）", () => {
+    const { modes } = setup();
+    // 未接受任何状态前为 -1；接受事件后跟随最新 revision，
+    // DrawingOverlay 的 rAF 收尾据此跳过迟到的收尾写入
+    expect(modes.acceptedRevision()).toBe(-1);
+    const first = modeEvent("drawing", "drawing");
+    modes.applyModeEvent(first);
+    expect(modes.acceptedRevision()).toBe(first.status.revision);
+    const newer = modeEvent("penetration", "penetration");
+    modes.applyModeEvent(newer);
+    expect(modes.acceptedRevision()).toBe(newer.status.revision);
+    // 迟到的旧事件不推进已接受版本
+    modes.applyModeEvent({
+      kind: "drawing-return",
+      status: {
+        mode: "drawing",
+        boardActive: false,
+        revision: 0,
+        sessionId: 0,
+      },
+    });
+    expect(modes.acceptedRevision()).toBe(newer.status.revision);
+  });
+
+  it("A05: 文字编辑/输入锁期间滚轮不改倍率", async () => {
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === "capture_screen"
+        ? new Promise((resolve) => setTimeout(() => resolve("c2NyZWVu"), 10))
+        : Promise.resolve(backendStatus("drawing")),
+    );
+    const { modes, textEditing, session } = setup();
+    const zoomPromise = modes.toggleZoom();
+    await vi.advanceTimersByTimeAsync(20); // capture 的 10ms 定时器（fake timers）
+    await zoomPromise;
+    expect(modes.zoom.value).toBe(2);
+    const wheel = {
+      deltaY: -1,
+      preventDefault: vi.fn(),
+    } as unknown as WheelEvent;
+    // 文字编辑中：忽略滚轮
+    textEditing.value = { x: 0, y: 0, value: "", anchor: null };
+    modes.onWheel(wheel);
+    expect(modes.zoom.value).toBe(2);
+    textEditing.value = null;
+    // 输入锁中：忽略滚轮
+    const lease = session.tryAcquire("export", true)!;
+    modes.onWheel(wheel);
+    expect(modes.zoom.value).toBe(2);
+    lease.release();
+    // 无锁无编辑：正常调倍率
+    modes.onWheel(wheel);
+    expect(modes.zoom.value).toBe(4);
+  });
+
   it("过渡锁窗口内 exitAnnotation 被拒：Exit 点击不得绕锁退出标注（九轮审查 P2）", async () => {
     const { modes, uiLocked } = setup();
     await modes.togglePenetration(); // 进入穿透
@@ -444,11 +610,11 @@ describe("useOverlayModes 异步副作用串行化（二轮审查）", () => {
       (cmd: string) =>
         new Promise((resolve) => {
           if (cmd === "exit_penetration_mode") {
-            releaseExit = () => resolve({});
+            releaseExit = () => resolve(backendStatus("drawing"));
           } else if (cmd === "capture_screen") {
             setTimeout(() => resolve("c2NyZWVu"), 50);
           } else {
-            resolve({});
+            resolve(backendStatus("drawing"));
           }
         }),
     );

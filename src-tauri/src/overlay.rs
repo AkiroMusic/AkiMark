@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -13,6 +13,28 @@ pub enum OverlayMode {
     Hidden,
     Drawing,
     Penetration,
+}
+
+/// 后端真实状态快照：转换命令的返回值与模式事件载荷共用。
+/// revision 单调递增（每次模式提交 +1）：前端据此丢弃迟到的旧事件/旧响应，
+/// 不让旧转换覆盖新转换的前端状态（修复 A03/A04 的迟到写入）。
+/// sessionId 在从 Hidden 激活时递增：前端据此识别"新会话"边界。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayStatus {
+    pub mode: OverlayMode,
+    pub board_active: bool,
+    pub revision: u64,
+    pub session_id: u64,
+}
+
+/// overlay-mode-changed 事件载荷：kind 保留原字符串语义（drawing /
+/// drawing-return / penetration / hidden），status 附带可校验的真实状态。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayModeEvent {
+    pub kind: &'static str,
+    pub status: OverlayStatus,
 }
 
 /// 激活保护时长：激活后这段时间内忽略失焦自动穿透（ms）
@@ -43,6 +65,10 @@ pub struct AppState {
     pub capture_in_progress: Arc<AtomicBool>,
     /// 当前注册失败的全局快捷键（被其他程序占用）
     pub shortcut_conflicts: Mutex<Vec<String>>,
+    /// 模式状态版本号：每次模式提交 +1（OverlayStatus.revision）
+    pub status_revision: AtomicU64,
+    /// 会话代际：从 Hidden 激活时 +1（OverlayStatus.sessionId）
+    pub session_id: AtomicU64,
 }
 
 impl AppState {
@@ -55,7 +81,39 @@ impl AppState {
             penetration_pending: Arc::new(AtomicBool::new(false)),
             capture_in_progress: Arc::new(AtomicBool::new(false)),
             shortcut_conflicts: Mutex::new(Vec::new()),
+            status_revision: AtomicU64::new(0),
+            session_id: AtomicU64::new(0),
         }
+    }
+
+    /// 模式提交后递增状态版本（转换核心在持锁状态下调用）
+    pub fn bump_status_revision(&self) {
+        self.status_revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 新会话开始（从 Hidden 激活）时递增会话代际，返回新值
+    pub fn begin_session(&self) -> u64 {
+        self.session_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 当前状态快照（调用方已持有模式锁；revision 与 mode 同锁内推进，
+    /// 快照内部自洽）。get_overlay_status 经 status_snapshot 持锁取快照，
+    /// 不得再走无锁的 get_mode + status 组合。
+    pub fn status(&self, mode: OverlayMode) -> OverlayStatus {
+        OverlayStatus {
+            mode,
+            board_active: self.board_active.load(Ordering::SeqCst),
+            revision: self.status_revision.load(Ordering::SeqCst),
+            session_id: self.session_id.load(Ordering::SeqCst),
+        }
+    }
+
+    /// 持锁状态快照（get_overlay_status 用，收官审查 BE-2）：与模式转换
+    /// 共用同一临界区，快照不会落在转换中间态。status() 只读原子量、无
+    /// 二次加锁，锁内调用无死锁风险。
+    pub fn status_snapshot(&self) -> OverlayStatus {
+        let mode = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        self.status(mode)
     }
 
     /// 置位激活保护（活跃臂 +1）。可重叠：多次置位需对应多次复位。
@@ -88,6 +146,14 @@ impl AppState {
 }
 
 pub const OVERLAY_LABEL: &str = "overlay";
+
+/// 部分失败回滚时的鼠标交互恢复值（纯函数，可单测）：
+/// 回滚前的真实模式是 Penetration → 保持 ignore=true（穿透外观不变）；
+/// 其余（Drawing）→ 恢复可交互。修复此前 hide 失败一律恢复可交互、
+/// 会把穿透态窗口变成拦截鼠标的分裂状态。
+fn rollback_ignore_events(prior: OverlayMode) -> bool {
+    prior == OverlayMode::Penetration
+}
 
 pub fn get_mode(state: &State<'_, AppState>) -> OverlayMode {
     *state.mode.lock().unwrap_or_else(|e| e.into_inner())
@@ -184,9 +250,18 @@ fn activate_drawing_locked(
         win32::clip_cursor(x, y, w, h);
     }
 
+    // 从 Hidden 激活：开启新会话（前端据此识别会话边界）
+    state.begin_session();
     *m = OverlayMode::Drawing;
+    state.bump_status_revision();
     crate::log::log(&format!("[mode] {source}: Hidden → Drawing"));
-    let _ = app.emit("overlay-mode-changed", "drawing");
+    let _ = app.emit(
+        "overlay-mode-changed",
+        OverlayModeEvent {
+            kind: "drawing",
+            status: state.status(OverlayMode::Drawing),
+        },
+    );
     Ok(())
 }
 
@@ -210,9 +285,10 @@ pub fn deactivate_drawing(
     app: &AppHandle,
     state: &State<'_, AppState>,
     source: &str,
-) -> AppResult<()> {
+) -> AppResult<OverlayStatus> {
     let mut m = state.mode.lock().unwrap_or_else(|e| e.into_inner());
-    deactivate_drawing_locked(app, state, &mut m, source)
+    deactivate_drawing_locked(app, state, &mut m, source)?;
+    Ok(state.status(OverlayMode::Hidden))
 }
 
 /// 退出绘制模式核心（锁已持有）。
@@ -226,23 +302,34 @@ fn deactivate_drawing_locked(
         .get_webview_window(OVERLAY_LABEL)
         .ok_or(crate::error::AppError::WindowNotFound(OVERLAY_LABEL.into()))?;
 
+    // 记录回滚前的真实模式：hide 失败时按它恢复交互性（Penetration → 保持穿透）
+    let prior = *m;
     window.set_ignore_cursor_events(true)?;
     if let Err(e) = window.hide() {
-        // 部分失败回滚：窗口已置穿透但仍在屏上，尽力恢复可交互；
-        // 模式保持 Drawing，与窗口实际状态一致，错误传回调用方
-        let _ = window.set_ignore_cursor_events(false);
-        crate::log::log(&format!("deactivate_drawing: hide 失败，已恢复可交互: {e}"));
+        // 部分失败回滚：窗口仍在屏上，按回滚前模式恢复一致外观；
+        // 模式保持不变，错误传回调用方
+        let _ = window.set_ignore_cursor_events(rollback_ignore_events(prior));
+        crate::log::log(&format!(
+            "deactivate_drawing: hide 失败，已按 {prior:?} 回滚: {e}"
+        ));
         return Err(e.into());
     }
     // 隐藏成功后才释放光标钳制：失败早退时钳制保持原状
     #[cfg(target_os = "windows")]
     win32::release_cursor();
     *m = OverlayMode::Hidden;
-    crate::log::log(&format!("[mode] {source}: Drawing → Hidden"));
+    state.bump_status_revision();
+    crate::log::log(&format!("[mode] {source}: {prior:?} → Hidden"));
     // 离开绘制模式即结束板书模式（webview 重载后前端标志可能丢失，后端兜底复位）。
     // 直接写原子量：set_board_active 也取模式锁，锁内不得再入。
     state.board_active.store(false, Ordering::SeqCst);
-    let _ = app.emit("overlay-mode-changed", "hidden");
+    let _ = app.emit(
+        "overlay-mode-changed",
+        OverlayModeEvent {
+            kind: "hidden",
+            status: state.status(OverlayMode::Hidden),
+        },
+    );
     Ok(())
 }
 
@@ -279,7 +366,7 @@ pub fn enter_penetration_mode(
     app: &AppHandle,
     state: &State<'_, AppState>,
     source: &str,
-) -> AppResult<()> {
+) -> AppResult<OverlayStatus> {
     let mut m = state.mode.lock().unwrap_or_else(|e| e.into_inner());
     enter_penetration_locked(app, state, &mut m, source)
 }
@@ -294,10 +381,11 @@ fn enter_penetration_locked(
     state: &State<'_, AppState>,
     m: &mut OverlayMode,
     source: &str,
-) -> AppResult<()> {
-    // 幂等：已在穿透模式 / 隐藏状态直接返回
+) -> AppResult<OverlayStatus> {
+    // 幂等：已在穿透模式 / 隐藏状态直接返回（no-op 返回真实状态，
+    // 前端据此同步，不当作"已提交转换"）
     if *m == OverlayMode::Penetration || *m == OverlayMode::Hidden {
-        return Ok(());
+        return Ok(state.status(*m));
     }
     // 板书模式期间穿透不可用：手动切换、全局热键、失焦自动穿透统一拒绝。
     // board_active 的写入方（set_board_active）同样持有模式锁，此检查-执行
@@ -305,7 +393,7 @@ fn enter_penetration_locked(
     if state.board_active.load(Ordering::SeqCst) {
         // 通知前端弹提示（前端自身也会在板书模式下拦截 X/M 快捷键，这里兜底热键/自动穿透路径）
         let _ = app.emit("penetration-blocked", ());
-        return Ok(());
+        return Ok(state.status(*m));
     }
     // 截屏生命周期（五轮审查 P2-02）：截屏期间进入穿透会让穿透事件先到
     // 清零 zoom、截图 IPC 返回后又无条件重开倍率 → "穿透 ∧ 缩放"并存，
@@ -313,7 +401,7 @@ fn enter_penetration_locked(
     //（前端 X 被 uiLocked 门控，此窗口内只有全局热键可达）。
     if state.capture_in_progress.load(Ordering::SeqCst) {
         crate::log::log("enter_penetration_mode: 截屏进行中，暂缓进入穿透");
-        return Ok(());
+        return Ok(state.status(*m));
     }
     let window = app
         .get_webview_window(OVERLAY_LABEL)
@@ -325,10 +413,18 @@ fn enter_penetration_locked(
     // "模式仍是 Drawing 但光标钳制已丢"的中间态（无需回滚逻辑）
     #[cfg(target_os = "windows")]
     win32::release_cursor();
+    let prior = *m;
     *m = OverlayMode::Penetration;
-    crate::log::log(&format!("[mode] {source}: Drawing → Penetration"));
-    let _ = app.emit("overlay-mode-changed", "penetration");
-    Ok(())
+    state.bump_status_revision();
+    crate::log::log(&format!("[mode] {source}: {prior:?} → Penetration"));
+    let _ = app.emit(
+        "overlay-mode-changed",
+        OverlayModeEvent {
+            kind: "penetration",
+            status: state.status(OverlayMode::Penetration),
+        },
+    );
+    Ok(state.status(OverlayMode::Penetration))
 }
 
 /// 退出穿透模式，回到绘制。
@@ -336,26 +432,33 @@ pub fn exit_penetration_mode(
     app: &AppHandle,
     state: &State<'_, AppState>,
     source: &str,
-) -> AppResult<()> {
+) -> AppResult<OverlayStatus> {
     let mut m = state.mode.lock().unwrap_or_else(|e| e.into_inner());
-    exit_penetration_locked(app, &mut m, source)
+    exit_penetration_locked(app, state, &mut m, source)
 }
 
 /// 退出穿透核心（锁已持有）：可交互 → 提交 → 钳制 → 广播全部在同一临界区。
 /// 此前光标钳制与事件在锁外执行：与并发的进入穿透交错会留下"后端已穿透、
 /// 光标却被重新钳制、前端收到迟到 drawing-return"的三方不一致
 ///（三轮审查 P1-01A）。
-fn exit_penetration_locked(app: &AppHandle, m: &mut OverlayMode, source: &str) -> AppResult<()> {
-    // 幂等：隐藏状态无需退出穿透
+fn exit_penetration_locked(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    m: &mut OverlayMode,
+    source: &str,
+) -> AppResult<OverlayStatus> {
+    // 幂等：隐藏状态无需退出穿透（no-op 返回真实状态）
     if *m == OverlayMode::Hidden {
-        return Ok(());
+        return Ok(state.status(*m));
     }
     let window = app
         .get_webview_window(OVERLAY_LABEL)
         .ok_or(crate::error::AppError::WindowNotFound(OVERLAY_LABEL.into()))?;
+    let prior = *m;
     window.set_ignore_cursor_events(false)?;
     *m = OverlayMode::Drawing;
-    crate::log::log(&format!("[mode] {source}: Penetration → Drawing"));
+    state.bump_status_revision();
+    crate::log::log(&format!("[mode] {source}: {prior:?} → Drawing"));
     // 回到绘制模式：重新限制光标到 overlay 窗口（画布）所在显示器。
     // 不能按光标所在屏钳制：穿透期间光标可能已移到其他显示器，
     // 钳在光标屏会把用户困在没有画布的屏上（点击无响应）。
@@ -366,8 +469,14 @@ fn exit_penetration_locked(app: &AppHandle, m: &mut OverlayMode, source: &str) -
         }
     }
     // 用独立事件值：前端据此保留已有笔迹（区别于从隐藏激活的 "drawing"）
-    let _ = app.emit("overlay-mode-changed", "drawing-return");
-    Ok(())
+    let _ = app.emit(
+        "overlay-mode-changed",
+        OverlayModeEvent {
+            kind: "drawing-return",
+            status: state.status(OverlayMode::Drawing),
+        },
+    );
+    Ok(state.status(OverlayMode::Drawing))
 }
 
 /// 切换穿透模式（全局热键入口）。判定与执行在同一临界区内，
@@ -377,12 +486,12 @@ pub fn toggle_penetration_mode(app: &AppHandle, state: &State<'_, AppState>) {
         let mut m = state.mode.lock().unwrap_or_else(|e| e.into_inner());
         match *m {
             OverlayMode::Penetration => {
-                exit_penetration_locked(app, &mut m, "hotkey:toggle_penetration")
+                exit_penetration_locked(app, state, &mut m, "hotkey:toggle_penetration")
             }
             OverlayMode::Drawing => {
                 enter_penetration_locked(app, state, &mut m, "hotkey:toggle_penetration")
             }
-            _ => Ok(()),
+            _ => Ok(state.status(*m)),
         }
     };
     if let Err(e) = result {
@@ -396,15 +505,26 @@ pub fn toggle_penetration_mode(app: &AppHandle, state: &State<'_, AppState>) {
 /// `board_active=true` 与 `OverlayMode::Penetration` 不会同时成立
 ///（原子退出穿透后再置位，三轮审查 P2-01）。
 /// 退出穿透失败时整体失败且标志不提交（四轮审查 P2-01），错误传回前端。
+/// 返回置位后的真实状态快照（含最新 revision），供前端同步。
 pub fn set_board_active(
     app: &AppHandle,
     state: &State<'_, AppState>,
     active: bool,
-) -> AppResult<()> {
+) -> AppResult<OverlayStatus> {
     let mut m = state.mode.lock().unwrap_or_else(|e| e.into_inner());
+    let prior = *m;
     set_board_active_locked(&mut m, &state.board_active, active, |m| {
-        exit_penetration_locked(app, m, "ipc:set_board_active")
-    })
+        // 测试 seam 的闭包签名是 AppResult<()>：退出成功后丢弃状态快照
+        //（外层统一计算最终 status），失败原样传播、标志不得提交
+        exit_penetration_locked(app, state, m, "ipc:set_board_active").map(|_| ())
+    })?;
+    // 标志本身是原子量（非模式）：提交后递增 revision，让前端能把
+    // "板书标志变化"也纳入版本判定，迟到的旧状态不得覆盖新标志
+    state.bump_status_revision();
+    crate::log::log(&format!(
+        "[mode] ipc:set_board_active: {prior:?} board_active={active}"
+    ));
+    Ok(state.status(*m))
 }
 
 /// 板书置位协调核心（纯逻辑，测试可注入退出穿透闭包，无需 mock tauri）。
@@ -516,5 +636,54 @@ mod tests {
         state.disarm_activation_guard();
         state.disarm_activation_guard(); // 多复位一次：仍为 0
         assert!(!state.activation_guard_active());
+    }
+
+    #[test]
+    fn rollback_ignore_events_follows_prior_mode() {
+        // hide 失败回滚：Penetration 保持穿透外观（ignore=true），Drawing 恢复可交互
+        assert!(rollback_ignore_events(OverlayMode::Penetration));
+        assert!(!rollback_ignore_events(OverlayMode::Drawing));
+        assert!(!rollback_ignore_events(OverlayMode::Hidden));
+    }
+
+    #[test]
+    fn status_snapshot_reads_without_external_lock() {
+        // get_overlay_status 经 status_snapshot 自取模式锁（收官审查 BE-2）：
+        // 不要求调用方预持锁，且快照与当前模式一致
+        let state = AppState::new(AppConfig::default());
+        state.bump_status_revision();
+        let status = state.status_snapshot();
+        assert_eq!(status.mode, OverlayMode::Hidden);
+        assert_eq!(status.revision, 1);
+    }
+
+    #[test]
+    fn status_serializes_camel_case_with_counters() {
+        // 前端契约：OverlayStatus 序列化为 camelCase，revision/sessionId 随提交推进
+        let state = AppState::new(AppConfig::default());
+        state.bump_status_revision();
+        let status = state.status(OverlayMode::Drawing);
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains("\"mode\":\"drawing\""), "{json}");
+        assert!(json.contains("\"boardActive\":false"), "{json}");
+        assert!(json.contains("\"revision\":1"), "{json}");
+        assert!(json.contains("\"sessionId\":0"), "{json}");
+        state.begin_session();
+        assert_eq!(state.status(OverlayMode::Drawing).session_id, 1);
+        // revision 不受会话切换影响：只随模式提交递增
+        assert_eq!(state.status(OverlayMode::Drawing).revision, 1);
+    }
+
+    #[test]
+    fn mode_event_serializes_kind_and_status() {
+        let state = AppState::new(AppConfig::default());
+        state.bump_status_revision();
+        let event = OverlayModeEvent {
+            kind: "drawing-return",
+            status: state.status(OverlayMode::Drawing),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"kind\":\"drawing-return\""), "{json}");
+        assert!(json.contains("\"sessionId\":0"), "{json}");
     }
 }

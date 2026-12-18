@@ -15,6 +15,15 @@ import { useToast } from "../composables/useToast";
 import { useTextEditor } from "../composables/useTextEditor";
 import { usePrefsSync } from "../composables/usePrefsSync";
 import { useOverlayModes } from "../composables/useOverlayModes";
+import { useOverlaySession } from "../composables/useOverlaySession";
+import {
+  composeExportCanvasCore,
+  ensureBlurBaseCore,
+  isStaleExportError,
+  rafWaitFrame,
+  type RenderSnapshot,
+} from "../composables/useCaptureOperations";
+import type { OverlayModeEvent } from "../composables/overlayEvents";
 import { COLOR_PALETTE } from "../constants/colors";
 import {
   BOARD_COLORS,
@@ -46,11 +55,28 @@ const initError = ref(false);
 
 // ---- 工具栏位置（localStorage 记忆；不放 config 避免污染用户配置文件） ----
 const TOOLBAR_POS_KEY = "akimark.toolbarPos";
+/** 校验存储的坐标：非有限数/损坏 JSON 一律丢弃（审查 A20） */
+function parseToolbarPos(raw: string): { x: number; y: number } | null {
+  try {
+    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+    if (
+      typeof parsed?.x === "number" &&
+      Number.isFinite(parsed.x) &&
+      typeof parsed?.y === "number" &&
+      Number.isFinite(parsed.y)
+    ) {
+      return { x: parsed.x, y: parsed.y };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 const toolbarPos = ref<{ x: number; y: number } | null>(
   (() => {
     try {
       const raw = localStorage.getItem(TOOLBAR_POS_KEY);
-      return raw ? (JSON.parse(raw) as { x: number; y: number }) : null;
+      return raw ? parseToolbarPos(raw) : null;
     } catch {
       return null;
     }
@@ -190,21 +216,18 @@ const {
 } = usePrefsSync({ drawing, boardDefault, setLocale });
 
 // ---- 模式状态机（板书/缩放/聚光灯/穿透/工具栏，互斥规则见 modeMutex.ts） ----
-// 导出/放大镜截屏期间锁定输入：防止键盘/指针事件篡改 history，导致导出图与所见不一致。
-// 用 ref 而非普通变量：锁状态要驱动 ToolToolbar 的 inert（九轮审查 P2，
-// 过渡锁窗口内工具栏整体禁交互）
-const uiLocked = ref(false);
+// 会话边界 + 输入锁（审查 A02）：uiLocked 派生自活跃租约——截屏/导出/过渡
+// 各持租约，finally 只释放自己的；resetModes/dispose 使会话失效，迟到的
+// 异步流程不得再写状态。锁状态驱动 ToolToolbar 的 inert（九轮审查 P2）。
+const session = useOverlaySession();
+const uiLocked = session.uiLocked;
 const modes = useOverlayModes({
   drawing,
   showToast,
   t,
-  uiLocked: {
-    get: () => uiLocked.value,
-    set: (v) => {
-      uiLocked.value = v;
-    },
-  },
+  session,
   textEditing,
+  commitText,
   boardDefault,
   strokeActive,
   beforeCapture: commitActiveStroke,
@@ -227,7 +250,8 @@ const {
   toggleToolbarWithSpace,
   onWheel,
   resetModes,
-  syncPenetrationFromBackend,
+  applyModeEvent,
+  acceptedRevision,
   dispose: disposeModes,
 } = modes;
 
@@ -297,9 +321,13 @@ function syncCursorDom() {
 
   if (zoomLayerEl.value && zoom.value > 0) {
     // 缩放视觉原点：与 mapToCapture 的逆映射锚点同源，否则笔画偏移
-    // (1-z)×(光标-锚点)。笔画进行中锁定按下时刻的冻结锚点，空闲跟随光标。
+    // (1-z)×(光标-锚点)。笔画进行中锁定按下时刻的冻结锚点；文字编辑中
+    // 锁定打开输入框时的冻结锚点（审查 A05：落笔逆映射与视觉原点同源）；
+    // 空闲跟随光标。
     const origin =
-      strokeActive.value && zoomAnchor.value ? zoomAnchor.value : cursor;
+      strokeActive.value && zoomAnchor.value
+        ? zoomAnchor.value
+        : (textEditing.value?.anchor ?? cursor);
     zoomLayerEl.value.style.transformOrigin = `${origin.x}px ${origin.y}px`;
   }
 }
@@ -327,7 +355,8 @@ let rmbErasing = false;
 let activePointerId: number | null = null;
 /** 右键按住擦除前的工具：松开右键后恢复 */
 let prevToolBeforeRmb: Tool | null = null;
-let exportInFlight = false;
+/** 卸载守卫：异步监听注册/config 加载返回时组件可能已销毁 */
+let disposed = false;
 let clearListener: (() => void) | null = null;
 let modeListener: (() => void) | null = null;
 let configListener: (() => void) | null = null;
@@ -404,9 +433,10 @@ function capturePointer(e: PointerEvent) {
   }
 }
 
-/** 结束一次指针交互的公共清理：结束笔画 + 恢复右键临时橡皮前的工具 + 复位标志 */
-function endPointerInteraction() {
-  if (pointerDown || rmbErasing) {
+/** 结束/取消一次指针交互的公共清理：提交或丢弃笔画 + 恢复右键临时橡皮
+ * 前的工具 + 复位标志（审查 A04：clear/hidden/新会话统一走 cancel 路径） */
+function settlePointerInteraction(commit: boolean) {
+  if (commit && (pointerDown || rmbErasing)) {
     drawing.endDraw();
   }
   // 右键临时橡皮：松开后恢复之前的工具（仅当当前仍是临时橡皮时，避免覆盖用户新选工具）
@@ -422,6 +452,23 @@ function endPointerInteraction() {
   rmbErasing = false;
   activePointerId = null;
   strokeActive.value = false;
+}
+
+function endPointerInteraction() {
+  settlePointerInteraction(true);
+}
+
+/** 会话级重置的组件侧收尾（clear-drawing / hidden / drawing 事件共享）：
+ * 取消进行中手势（不提交——被清屏/退出的笔画从未进入 history）、收起文字框 */
+function settleForSessionReset() {
+  settlePointerInteraction(false);
+  textEditing.value = null;
+}
+
+/** 模式切换类快捷键在笔画中途按下：先收尾笔画再改变变换（审查 A05，
+ * 避免同一笔画跨缩放/板书变换导致坐标错位） */
+function finishStrokeForModeChange() {
+  if (pointerDown || rmbErasing) endPointerInteraction();
 }
 
 function onPointerMove(e: PointerEvent) {
@@ -557,6 +604,7 @@ function onKeyDown(e: KeyboardEvent) {
       break;
     case "b":
     case "B":
+      finishStrokeForModeChange();
       cycleBoard();
       break;
     case " ":
@@ -567,15 +615,18 @@ function onKeyDown(e: KeyboardEvent) {
       break;
     case "x":
     case "X":
+      finishStrokeForModeChange();
       void togglePenetration();
       break;
     case "f":
     case "F":
+      finishStrokeForModeChange();
       toggleSpotlight();
       break;
     case "m":
     case "M":
       // 放大镜已并入屏幕缩放：M/Z 同键开关（在途笔画由 beforeCapture 提交）
+      finishStrokeForModeChange();
       toggleZoom();
       break;
     case "z":
@@ -584,12 +635,14 @@ function onKeyDown(e: KeyboardEvent) {
         drawing.undo();
         showToast(t("action.undo"));
       } else {
+        finishStrokeForModeChange();
         toggleZoom();
       }
       break;
     case "s":
     case "S":
-      if (!meta) void exportScreenshot();
+      // 忽略 repeat：按住 S 会反复触发"隐藏 UI → 截屏 → 落盘"（与 C/D 同理）
+      if (!meta && !e.repeat) void exportScreenshot();
       break;
     case "c":
     case "C":
@@ -630,6 +683,7 @@ function onKeyDown(e: KeyboardEvent) {
       break;
     case "Escape":
       // 逐级退出：缩放 → 聚光灯 → 板书 → 标注模式（由最"浅"的叠加态开始）
+      finishStrokeForModeChange();
       stepBack();
       break;
   }
@@ -654,7 +708,15 @@ function cycleColor(dir: 1 | -1) {
 }
 
 // ---- 马赛克笔底图 ----
-let blurCaptureInFlight = false;
+/** base64 PNG → HTMLImageElement（onload 兜底：decode() 在部分 WebView 不稳定） */
+function decodePngDataUrl(base64: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("image decode failed"));
+    img.src = `data:image/png;base64,${base64}`;
+  });
+}
 
 /** 提交进行中的笔画（导出/复制/截屏底图前调用）：
  * renderTo 只渲染已提交的 history，未提交的 currentAction 会缺席导出图，
@@ -665,154 +727,130 @@ function commitActiveStroke() {
   }
 }
 
-/** 确保马赛克底图就绪：临时隐藏 UI → capture_screen → decode；黑板模式用板书纯色底 */
+/** 确保马赛克底图就绪：统一走 useCaptureOperations 核心（会话租约 +
+ * 两个 await 边界的失效检查，审查 A02）。互斥由 exclusive 租约保证，
+ * UI 隐藏/恢复与失败提示全部在核心内按 isCurrent 决定。 */
 async function ensureBlurBase() {
-  if (drawing.hasBlurBase() || blurCaptureInFlight) return;
-  commitActiveStroke();
-  // 黑板模式：不截屏，直接以板书纯色做马赛克底，避免马赛克暴露屏幕内容
-  if (boardMode.value !== "none") {
-    drawing.setBlurBaseColor(
-      boardMode.value === "white" ? BOARD_COLORS.white : BOARD_COLORS.black,
-    );
-    return;
-  }
-  blurCaptureInFlight = true;
-  const prevToolbar = showToolbar.value;
-  const prevSpotlight = spotlight.value;
-  const prevText = textEditing.value;
-  showToolbar.value = false;
-  spotlight.value = false;
-  textEditing.value = null;
-
-  uiLocked.value = true;
-  await new Promise((r) => requestAnimationFrame(() => r(null)));
-
+  const lease = session.tryAcquire("blurBase", true);
+  if (!lease) return;
   try {
-    const base64 = await invoke<string>("capture_screen");
-    const img = new Image();
-    img.src = `data:image/png;base64,${base64}`;
-    await img.decode();
-    drawing.setBlurBase(img);
-    // 成功提示：首次点击只截屏不落笔，若无提示用户会以为"点了没反应"
-    showToast(t("action.blurReady"));
-  } catch (err) {
-    console.warn("[akimark] ensure_blur_base capture_screen failed", err);
-    showToast(t("action.captureFailed"));
+    await ensureBlurBaseCore(
+      {
+        showToolbar,
+        spotlight,
+        textEditing,
+        board: () => boardMode.value,
+        commitActiveStroke,
+        commitText,
+        setBlurBase: (img) => drawing.setBlurBase(img),
+        setBlurBaseColor: (color) => drawing.setBlurBaseColor(color),
+        showToast: (msg) => showToast(msg),
+        t,
+        capture: () => invoke<string>("capture_screen"),
+        decode: decodePngDataUrl,
+        waitFrame: rafWaitFrame,
+      },
+      lease,
+    );
   } finally {
-    uiLocked.value = false;
-    showToolbar.value = prevToolbar;
-    spotlight.value = prevSpotlight;
-    textEditing.value = prevText;
-    blurCaptureInFlight = false;
+    lease.release();
   }
 }
 
 // ---- 导出截图 / 复制到剪贴板 ----
-async function exportScreenshot() {
-  if (exportInFlight) return;
-  exportInFlight = true;
+/**
+ * 冻结导出输入（审查 A02）：提交在途笔画 → 快照动作/板书/尺寸/缩放。
+ * await（截屏/解码）期间的 history 变化不进入本次导出。
+ */
+function makeRenderSnapshot(): RenderSnapshot {
   commitActiveStroke();
-  uiLocked.value = true;
+  // 导出位图同样受 MAX_CANVAS_PIXELS 约束：8K 屏按 devicePixelRatio 直乘
+  // 会同时创建 3 份全屏 canvas + base64，内存峰值无界
+  const maxExportScale = Math.sqrt(
+    9_000_000 / Math.max(1, window.innerWidth * window.innerHeight),
+  );
+  return {
+    actions: drawing.snapshotActions(),
+    board: boardMode.value,
+    cssWidth: window.innerWidth,
+    cssHeight: window.innerHeight,
+    scale: Math.min(window.devicePixelRatio, maxExportScale),
+  };
+}
+
+/** 导出/复制共用的核心依赖（审查 A02/A11：冻结快照渲染 + 租约失效检查） */
+const exportDeps = {
+  showToolbar,
+  spotlight,
+  textEditing,
+  snapshot: makeRenderSnapshot,
+  renderSnapshot: (
+    target: HTMLCanvasElement,
+    snapshot: RenderSnapshot,
+    baseImg: HTMLImageElement | null,
+  ) =>
+    drawing.renderTo(
+      target,
+      snapshot.cssWidth,
+      snapshot.cssHeight,
+      snapshot.scale,
+      baseImg,
+      snapshot.actions,
+    ),
+  boardColor: () =>
+    boardMode.value === "white" ? BOARD_COLORS.white : BOARD_COLORS.black,
+  commitText,
+  createCanvas: (w: number, h: number) => {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  },
+  capture: () => invoke<string>("capture_screen"),
+  decode: decodePngDataUrl,
+  waitFrame: rafWaitFrame,
+};
+
+async function exportScreenshot() {
+  // 互斥租约（替代 exportInFlight）：导出/复制共用 "export"，同时只允许一个
+  const lease = session.tryAcquire("export", true);
+  if (!lease) return;
   showToast(t("action.exporting"));
   try {
-    const composite = await composeExportCanvas();
+    const composite = await composeExportCanvasCore(exportDeps, lease);
     // 交给后端保存到图片目录；提示完整保存路径（完整路径需更久展示）
     const png = composite.toDataURL("image/png").split(",")[1];
     const savedPath = await invoke<string>("save_export", { pngBase64: png });
-    showToast(`${t("action.exported")} ${savedPath}`, TOAST_EXPORT_MS);
+    // 会话过期（清屏/退出）：保存已发出无法撤回，但不再弹误导性提示
+    if (lease.isCurrent()) {
+      showToast(`${t("action.exported")} ${savedPath}`, TOAST_EXPORT_MS);
+    }
   } catch (err) {
-    console.warn("[akimark] export_screenshot failed", err);
-    showToast(t("action.exportFailed"));
+    if (!isStaleExportError(err)) {
+      console.warn("[akimark] export_screenshot failed", err);
+      if (lease.isCurrent()) showToast(t("action.exportFailed"));
+    }
   } finally {
-    uiLocked.value = false;
-    exportInFlight = false;
+    lease.release();
   }
 }
 
 /** 复制标注到剪贴板（PNG）：Ctrl+C 或工具栏复制按钮，复用导出合成管线 */
 async function copyAnnotation() {
-  if (exportInFlight) return;
-  exportInFlight = true;
-  commitActiveStroke();
-  uiLocked.value = true;
+  const lease = session.tryAcquire("export", true);
+  if (!lease) return;
   try {
-    const composite = await composeExportCanvas();
+    const composite = await composeExportCanvasCore(exportDeps, lease);
     const png = composite.toDataURL("image/png").split(",")[1];
     await invoke("copy_png_to_clipboard", { pngBase64: png });
-    showToast(t("action.copied"));
+    if (lease.isCurrent()) showToast(t("action.copied"));
   } catch (err) {
-    console.warn("[akimark] copy_annotation failed", err);
-    showToast(t("action.copyFailed"));
-  } finally {
-    uiLocked.value = false;
-    exportInFlight = false;
-  }
-}
-
-/**
- * 合成"底图 + 已提交标注"为导出画布（导出保存与剪贴板复制共用）。
- * 内部临时隐藏 UI（工具栏/聚光灯/文字框）再请求后端截屏，结束必恢复。
- */
-async function composeExportCanvas(): Promise<HTMLCanvasElement> {
-  // 临时隐藏的 UI 状态：无论成功失败都要恢复（finally 兜底，避免截屏失败后工具栏/聚光灯/文字框永久消失）
-  const prevToolbar = showToolbar.value;
-  const prevSpotlight = spotlight.value;
-  const prevText = textEditing.value;
-  try {
-    const isBoard = boardMode.value !== "none";
-    // 导出位图同样受 MAX_CANVAS_PIXELS 约束：8K 屏按 devicePixelRatio 直乘
-    // 会同时创建 3 份全屏 canvas + base64，内存峰值无界
-    const maxExportScale = Math.sqrt(
-      9_000_000 / Math.max(1, window.innerWidth * window.innerHeight),
-    );
-    const scale = Math.min(window.devicePixelRatio, maxExportScale);
-    const cssW = window.innerWidth;
-    const cssH = window.innerHeight;
-    const composite = document.createElement("canvas");
-    composite.width = Math.floor(cssW * scale);
-    composite.height = Math.floor(cssH * scale);
-    const ctx = composite.getContext("2d");
-    if (!ctx) throw new Error("no 2d context");
-
-    let baseImg: HTMLImageElement | null = null;
-    if (isBoard) {
-      // 黑白板模式：底图直接用纯色填充，跳过截屏（省去窗口隐藏/恢复的闪烁）
-      ctx.fillStyle =
-        boardMode.value === "white" ? BOARD_COLORS.white : BOARD_COLORS.black;
-      ctx.fillRect(0, 0, composite.width, composite.height);
-    } else {
-      // 1. 临时隐藏 UI（工具栏/光标/聚光灯/文字框）并请后端截取屏幕底图
-      showToolbar.value = false;
-      spotlight.value = false;
-      textEditing.value = null;
-
-      // 等一帧让 DOM 隐藏生效
-      await new Promise((r) => requestAnimationFrame(() => r(null)));
-
-      const base64 = await invoke<string>("capture_screen");
-
-      // 2. 合成：底图 + 已提交笔画
-      const img = new Image();
-      img.src = `data:image/png;base64,${base64}`;
-      await img.decode();
-      baseImg = img;
-      ctx.drawImage(img, 0, 0, composite.width, composite.height);
+    if (!isStaleExportError(err)) {
+      console.warn("[akimark] copy_annotation failed", err);
+      if (lease.isCurrent()) showToast(t("action.copyFailed"));
     }
-
-    // 笔画先画到独立透明层：橡皮用 destination-out 擦透明层只会擦掉笔画，
-    // 直接画到底图上会打穿底图像素（导出 PNG 出现透明洞）。
-    const drawLayer = document.createElement("canvas");
-    drawLayer.width = composite.width;
-    drawLayer.height = composite.height;
-    // base 传入导出用新截屏，保证马赛克导出时用最新画面
-    drawing.renderTo(drawLayer, cssW, cssH, scale, baseImg);
-    ctx.drawImage(drawLayer, 0, 0);
-    return composite;
   } finally {
-    // 恢复 UI（无论成功失败）
-    showToolbar.value = prevToolbar;
-    spotlight.value = prevSpotlight;
-    textEditing.value = prevText;
+    lease.release();
   }
 }
 
@@ -821,6 +859,8 @@ async function setupListeners() {
   const { listen } = await import("@tauri-apps/api/event");
 
   clearListener = await listen<boolean>("clear-drawing", () => {
+    // 全局清屏：取消进行中手势/文字 → 清画布 → 复位叠加态（审查 A04）
+    settleForSessionReset();
     drawing.hardReset();
     resetModes();
   });
@@ -836,39 +876,63 @@ async function setupListeners() {
     applyConfigUpdate(e.payload);
   });
 
-  modeListener = await listen<string>("overlay-mode-changed", (e) => {
-    const mode = e.payload;
-    if (mode === "drawing-return") {
-      // 从穿透切回绘制：保留已有笔迹，只恢复交互（画布尺寸可能已变，同步重设）
-      cursorVisible.value = true;
-      showToolbar.value = true;
-      isPenetrating.value = false;
-      resizeCanvases();
-    } else if (mode === "drawing") {
-      // 正常激活：重置画布尺寸；preserveDrawings 开启时保留已有笔迹
-      requestAnimationFrame(() => {
+  modeListener = await listen<OverlayModeEvent>("overlay-mode-changed", (e) => {
+    const event = e.payload;
+    // 事件排队期间会话可能已切换（审查 A04）：记录事件时刻的会话代际，
+    // 延迟 rAF 回调先比对再执行
+    const epochAtEvent = session.epoch();
+    // 权威状态/工具栏同步（revision 单调判定在 composable 内，迟到旧事件直接丢弃）
+    applyModeEvent(event);
+    switch (event.kind) {
+      case "drawing-return":
+        // 从穿透切回绘制：保留已有笔迹，只恢复交互（画布尺寸可能已变，同步重设）
+        cursorVisible.value = true;
         resizeCanvases();
+        break;
+      case "drawing": {
+        // 收官审查 FE-5：记录事件时刻的权威状态版本，rAF 收尾前复核——
+        // 事件间隔内若已接受更新的权威状态（如迟到的穿透事件），本事件的
+        // 收尾写入不得覆盖
+        const revAtEvent = event.status.revision;
+        // 正常激活：重置画布尺寸；preserveDrawings 开启时保留已有笔迹
+        requestAnimationFrame(() => {
+          if (session.epoch() !== epochAtEvent) return;
+          settleForSessionReset();
+          resizeCanvases();
+          if (!preserveDrawings.value) {
+            drawing.hardReset();
+          } else {
+            // 保留笔迹的会话切换仍须作废马赛克底图：新会话打码当前屏幕，
+            // 不得采样上一会话的过期桌面截屏（收官审查 FE-1）
+            drawing.resetSessionKeepDrawings();
+          }
+          resetModes();
+          // 新会话从干净状态开始：缩放/板书/聚光灯全部复位
+          cursorVisible.value = true;
+          if (acceptedRevision() > revAtEvent) return;
+          showToolbar.value = true;
+          isPenetrating.value = false;
+        });
+        break;
+      }
+      case "penetration":
+        // 权威状态已由 applyModeEvent 同步（isPenetrating/zoom 清零/工具栏隐藏）
+        break;
+      case "hidden":
+        cursorVisible.value = false;
+        showToolbar.value = false;
+        isPenetrating.value = false;
+        settleForSessionReset();
         if (!preserveDrawings.value) {
           drawing.hardReset();
+        } else {
+          // 同 drawing 分支：保留笔迹但作废马赛克底图（收官审查 FE-1）
+          drawing.resetSessionKeepDrawings();
         }
         resetModes();
-        // 新会话从干净状态开始：缩放/板书/聚光灯全部复位
-        cursorVisible.value = true;
-        showToolbar.value = true;
-        isPenetrating.value = false;
-      });
-    } else if (mode === "penetration") {
-      syncPenetrationFromBackend(true);
-    } else if (mode === "hidden") {
-      cursorVisible.value = false;
-      showToolbar.value = false;
-      isPenetrating.value = false;
-      if (!preserveDrawings.value) {
-        drawing.hardReset();
-      }
-      resetModes();
-      // 退出标注时兜底落盘绘制预设
-      flushPrefsSave();
+        // 退出标注时兜底落盘绘制预设
+        flushPrefsSave();
+        break;
     }
   });
 }
@@ -888,7 +952,7 @@ onMounted(async () => {
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("resize", onResizeDebounced);
   // 滚轮调缩放倍率/聚光灯半径：Vue 模板对 wheel 默认 passive，preventDefault 需手动非 passive 监听
-  window.addEventListener("wheel", onWheel, { passive: false });
+  window.addEventListener("wheel", onWheelGuarded, { passive: false });
   // 指针捕获丢失兜底：窗口级 pointerup 确保笔画不悬挂
   window.addEventListener("pointerup", onWindowPointerUp);
 
@@ -905,7 +969,20 @@ onMounted(async () => {
 
   try {
     await setupListeners();
+    // 监听注册完成时组件可能已卸载（快速开关）：立即反注册，不泄漏
+    if (disposed) {
+      clearListener?.();
+      modeListener?.();
+      configListener?.();
+      blockedListener?.();
+      clearListener = null;
+      modeListener = null;
+      configListener = null;
+      blockedListener = null;
+      return;
+    }
   } catch (err) {
+    if (disposed) return;
     console.warn("[akimark] setup_listeners failed", err);
     initError.value = true;
   }
@@ -913,29 +990,40 @@ onMounted(async () => {
   // 加载 config 应用默认工具/颜色/线宽
   try {
     const cfg = await invoke<AppConfig>("get_config");
+    if (disposed) return;
     applyConfig(cfg);
   } catch (err) {
+    if (disposed) return;
     console.warn("[akimark] get_config failed", err);
     initError.value = true;
   }
 
   // 若窗口已可见（例如启动即进入标注），立即初始化
   requestAnimationFrame(() => {
-    resizeCanvases();
+    if (!disposed) resizeCanvases();
   });
 });
 
+/** 滚轮入口守卫（审查 A05）：笔画进行中不改变缩放/聚光灯——
+ * 同一笔画跨变换会导致坐标错位；输入锁/文字编辑的拦截在 composable 内 */
+function onWheelGuarded(e: WheelEvent) {
+  if (pointerDown || rmbErasing) return;
+  onWheel(e);
+}
+
 onBeforeUnmount(() => {
+  disposed = true;
   window.removeEventListener("keydown", onKeyDown);
   window.removeEventListener("resize", onResizeDebounced);
-  window.removeEventListener("wheel", onWheel);
+  window.removeEventListener("wheel", onWheelGuarded);
   window.removeEventListener("pointerup", onWindowPointerUp);
   clearListener?.();
   modeListener?.();
   configListener?.();
   blockedListener?.();
   drawing.destroy();
-  // 各 composable 定时器/资源清理（toast/文字聚焦/防抖保存兜底落盘/缩放底图 Blob）
+  // 各 composable 定时器/资源清理（toast/文字聚焦/防抖保存兜底落盘/缩放底图
+  // Blob/会话租约失效）
   disposeToast();
   disposeTextEditor();
   disposePrefs();
@@ -944,9 +1032,6 @@ onBeforeUnmount(() => {
     window.clearTimeout(resizeTimer);
     resizeTimer = null;
   }
-  blurCaptureInFlight = false;
-  exportInFlight = false;
-  uiLocked.value = false;
 });
 </script>
 
