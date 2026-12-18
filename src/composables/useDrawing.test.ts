@@ -376,6 +376,24 @@ describe("useDrawing 渐隐笔 / 马赛克笔", () => {
     expect(drawing.hasBlurBase()).toBe(false);
   });
 
+  it("马赛克笔：resetSessionKeepDrawings 清底图但保留笔迹（收官审查 FE-1）", () => {
+    const { drawing } = setup();
+    drawing.setBlurBase({} as CanvasImageSource);
+    drawing.currentTool.value = "pen";
+    drawing.startDraw(pointer(10, 10));
+    drawing.drawTo(pointer(40, 40));
+    drawing.endDraw();
+    flushRaf();
+    const historyBefore = drawing.snapshotActions().length;
+    expect(historyBefore).toBeGreaterThan(0);
+    // 会话级清理：底图作废（新会话打码当前屏幕），笔迹历史原样保留
+    drawing.resetSessionKeepDrawings();
+    expect(drawing.hasBlurBase()).toBe(false);
+    expect(drawing.snapshotActions().length).toBe(historyBefore);
+    // 保留笔迹模式下撤销/重做栈不随会话清理丢失
+    expect(drawing.canUndo.value).toBe(true);
+  });
+
   it("马赛克笔：尾区清理与相交采样重贴路径正确（三轮审查 P3-01，四轮修正 mock）", () => {
     const { drawing, previewCtx } = setup();
     drawing.setBlurBase({} as CanvasImageSource);
@@ -675,8 +693,9 @@ describe("useDrawing 增量渲染（v0.2.6 性能）", () => {
     flushRaf();
     drawing.drawTo(pointer(70, 10, 0.5, "pen"));
     flushRaf();
-    // 4 帧渲染只允许 1 次 clearRect（首帧全画，其余追加）
-    expect(countCalls(previewCtx.ctx, "clearRect")).toBe(1);
+    // 4 帧渲染中手势内只 clear 1 次（首帧全画，其余追加）；
+    // 提交后再 clear 1 次把预览层清空（笔画已进 history，不清会双绘）
+    expect(countCalls(previewCtx.ctx, "clearRect")).toBe(2);
     // 后续帧确实画了新段（逐段 stroke 持续发生）
     expect(countCalls(previewCtx.ctx, "stroke")).toBeGreaterThanOrEqual(3);
   });
@@ -751,6 +770,87 @@ describe("useDrawing 增量渲染（v0.2.6 性能）", () => {
     // 全量重绘 = 全部弧长采样 + 至多 1 个尾点补偿
     expect(drawImage.mock.calls.length).toBeLessThanOrEqual(5001);
     expect(drawImage.mock.calls.length).toBeGreaterThan(0);
+  });
+
+  it("A08: 笔画中途 resize/DPI 变化后预览层重画（进行中笔画不消失）", () => {
+    const { drawing, previewCtx } = setup();
+    drawing.currentTool.value = "pen";
+    drawing.startDraw(pointer(10, 10));
+    drawing.drawTo(pointer(50, 50));
+    flushRaf();
+    const before = countCalls(previewCtx.ctx, "stroke");
+    expect(before).toBeGreaterThan(0);
+    // 手势进行中重建 backing store：预览进度作废且预览层必须置脏
+    drawing.setupCanvases(1200, 800, 1);
+    flushRaf();
+    expect(drawing.isDrawing.value).toBe(true);
+    expect(countCalls(previewCtx.ctx, "stroke")).toBeGreaterThan(before);
+  });
+
+  it("A08: 有效 dpr < 1 时清层清到物理全区域（identity 变换，不残留旧像素）", () => {
+    const { drawing, historyCtx } = setup();
+    drawing.startDraw(pointer(10, 10));
+    drawing.drawTo(pointer(30, 30));
+    drawing.endDraw();
+    flushRaf();
+    // 2000×1600 css @ 0.25 → 物理 500×400；全量重绘的清屏参数应为物理尺寸
+    drawing.setupCanvases(2000, 1600, 0.25);
+    flushRaf();
+    const clearMock = historyCtx.ctx.clearRect as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    const last = clearMock.mock.calls.at(-1) as unknown as [
+      number,
+      number,
+      number,
+      number,
+    ];
+    expect(last).toEqual([0, 0, 500, 400]);
+  });
+
+  it("A09: 橡皮提交后渐隐层置脏重绘（正在擦除渐隐笔画立即生效）", () => {
+    const { drawing, fadingCtx } = setup();
+    drawing.currentTool.value = "fading";
+    drawing.startDraw(pointer(10, 10));
+    drawing.drawTo(pointer(60, 60));
+    drawing.endDraw();
+    flushRaf();
+    // 橡皮擦过渐隐笔画
+    drawing.currentTool.value = "eraser";
+    drawing.startDraw(pointer(20, 20));
+    drawing.drawTo(pointer(30, 30));
+    drawing.endDraw();
+    flushRaf();
+    // 提交后渐隐层被重绘（重放包含橡皮）
+    const clearMock = fadingCtx.ctx.clearRect as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    expect(clearMock.mock.calls.length).toBeGreaterThan(0);
+    expect(countCalls(fadingCtx.ctx, "stroke")).toBeGreaterThan(0);
+  });
+
+  it("A10: 混合清屏（普通 + 渐隐）过期后定时器停止，撤销条目剔空", () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+    const { drawing } = setup();
+    drawing.startDraw(pointer(10, 10));
+    drawing.drawTo(pointer(30, 30));
+    drawing.endDraw();
+    drawing.currentTool.value = "fading";
+    drawing.startDraw(pointer(50, 50));
+    drawing.endDraw();
+    drawing.clearAll(); // 混合条目：普通笔画 + 渐隐笔画
+    // 过期后多轮 tick：清理过期引用 → 条目剔空 → 无存活渐隐 → 停表
+    vi.advanceTimersByTime(FADE_DURATION_MS + 1000);
+    flushRaf();
+    vi.advanceTimersByTime(250);
+    flushRaf();
+    vi.advanceTimersByTime(250);
+    flushRaf();
+    expect(clearIntervalSpy).toHaveBeenCalled();
+    // 混合条目剔除过期渐隐后保留普通笔画：仍可撤销恢复那一笔
+    expect(drawing.canUndo.value).toBe(true);
+    clearIntervalSpy.mockRestore();
   });
 
   it("达到采样硬上限后继续移动：预览 drawImage 调用数零增长（尾块一并封顶）", () => {

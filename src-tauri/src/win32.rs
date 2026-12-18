@@ -5,7 +5,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    ClipCursor, GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
 };
 
 /// 光标所在显示器的物理像素矩形 (x, y, w, h)
@@ -57,6 +57,9 @@ fn get_monitor_rect(monitor: HMONITOR) -> Option<(i32, i32, u32, u32)> {
 }
 
 /// 一次性把窗口移动到光标所在显示器并置顶（混合 DPI 安全：WM_DPICHANGED 几何原子应用）。
+/// 不再带 SWP_SHOWWINDOW（修复 A07）：显示动作统一由 activate 流程的
+/// window.show() 在可失败步骤就绪后执行，避免定位阶段窗口提前可见、
+/// 后续步骤失败时留下"可见窗口 + Hidden 模式"的部分状态。
 pub fn position_window_on_monitor(hwnd: *mut c_void, x: i32, y: i32, w: u32, h: u32) -> bool {
     unsafe {
         let rect = RECT {
@@ -72,7 +75,7 @@ pub fn position_window_on_monitor(hwnd: *mut c_void, x: i32, y: i32, w: u32, h: 
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE,
         ) != 0
     }
 }

@@ -69,6 +69,19 @@ export function useDrawing(
   let currentAction: DrawAction | null = null;
   let lastPoint: Point | null = null;
 
+  /**
+   * 清层统一入口（审查 A08）：以恒等变换清到物理像素全区域。
+   * 此前直接 clearRect(canvas.width, canvas.height)——ctx 仍带 dpr
+   * 变换，等于"清 CSS 尺寸的物理倍数区域"；像素预算导致有效 dpr < 1
+   * 时清不完整个 backing store，留下残影。
+   */
+  function clearCanvas(ctx: CanvasRenderingContext2D) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    ctx.restore();
+  }
+
   // 渲染状态
   let historyCtx: CanvasRenderingContext2D | null = null;
   let fadingCtx: CanvasRenderingContext2D | null = null;
@@ -89,6 +102,8 @@ export function useDrawing(
    * 打码时以它为源，因此标注与背景会被一起模糊。
    */
   let blurComposite: HTMLCanvasElement | null = null;
+  /** 标注透明层：橡皮只擦这层，底图不被打穿（审查 A11） */
+  let blurAnnotationLayer: HTMLCanvasElement | null = null;
   let blurCompositeDirty = true;
 
   /**
@@ -173,11 +188,13 @@ export function useDrawing(
     }
 
     // 画布尺寸变化 → 马赛克合成底图需按新尺寸重建；进行中笔画的增量
-    // 进度作废（下一帧全量重画）；三层全部重绘
+    // 进度作废（下一帧全量重画）；三层全部重绘——预览层也必须置脏，
+    // 否则笔画中途 resize/DPI 变化后进行中的笔画从画面上消失（审查 A08）
     blurCompositeDirty = true;
     resetPreviewProgress();
     historyDirty = true;
     fadingDirty = true;
+    previewDirty = true;
     scheduleRender();
   }
 
@@ -438,10 +455,11 @@ export function useDrawing(
   /**
    * 确保马赛克合成底图就绪：base（屏幕截屏或板书纯色）+ 全部已提交标注
    * （马赛克除外，避免递归采样）。供 drawMosaicSegment 采样，让打码同时
-   * 覆盖标注与背景。node 测试环境无 DOM，保持 blurComposite = null，
+   * 覆盖标注与背景。actions 传入冻结快照时用快照重建（导出路径）。
+   * node 测试环境无 DOM，保持 blurComposite = null，
    * 回退直接采样 blurBase（旧行为，测试断言 drawImage 调用）。
    */
-  function ensureBlurComposite() {
+  function ensureBlurComposite(actions?: DrawAction[]) {
     if (!blurCompositeDirty) return;
     if (!historyCtx || typeof document === "undefined") return;
     const needsComposite =
@@ -459,7 +477,9 @@ export function useDrawing(
     cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     cctx.lineCap = "round";
     cctx.lineJoin = "round";
-    // 1. 底：板书纯色优先（黑板模式不截屏，避免暴露屏幕内容），否则屏幕截屏
+    // 1. 不透明底：板书纯色优先（黑板模式不截屏，避免暴露屏幕内容），否则屏幕截屏。
+    //    马赛克的采样源必须始终不透明——底图与标注分层（见下）后，橡皮擦出的
+    //    "洞"由底图像素补齐，采样不会再拿到透明区域（审查 A11）
     if (blurBaseColor) {
       cctx.fillStyle = blurBaseColor;
       cctx.fillRect(
@@ -477,11 +497,31 @@ export function useDrawing(
         historyCtx.canvas.height / dpr,
       );
     }
-    // 2. 已提交标注（马赛克动作不参与自身底图）
-    for (const action of history.value) {
-      if (action.tool === "blur") continue;
-      drawAction(cctx, action);
+    // 2. 标注画进独立透明层再合成：橡皮 destination-out 只擦标注层，
+    //    不会打穿底图（此前标注与底图同层重放橡皮，桌面像素被擦掉，
+    //    后续马赛克采样到透明区域会暴露未打码内容）
+    if (!blurAnnotationLayer) {
+      blurAnnotationLayer = document.createElement("canvas");
     }
+    blurAnnotationLayer.width = historyCtx.canvas.width;
+    blurAnnotationLayer.height = historyCtx.canvas.height;
+    const lctx = blurAnnotationLayer.getContext("2d");
+    if (!lctx) return;
+    lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    lctx.lineCap = "round";
+    lctx.lineJoin = "round";
+    for (const action of actions ?? history.value) {
+      if (action.tool === "blur") continue;
+      drawAction(lctx, action);
+    }
+    // 标注层按 1:1 设备像素贴回（同一变换下 drawImage 到 CSS 尺寸）
+    cctx.drawImage(
+      blurAnnotationLayer,
+      0,
+      0,
+      historyCtx.canvas.width / dpr,
+      historyCtx.canvas.height / dpr,
+    );
     blurCompositeDirty = false;
   }
 
@@ -740,12 +780,7 @@ export function useDrawing(
     if (!historyCtx) return;
     // 马赛克合成底图依赖当前 history（含标注），先重建再画 blur 动作
     ensureBlurComposite();
-    historyCtx.clearRect(
-      0,
-      0,
-      historyCtx.canvas.width,
-      historyCtx.canvas.height,
-    );
+    clearCanvas(historyCtx);
     for (const action of history.value) {
       if (action.tool === "fading") continue;
       drawAction(historyCtx, action);
@@ -762,7 +797,7 @@ export function useDrawing(
   function redrawFading() {
     if (!fadingCtx) return;
     ensureBlurComposite();
-    fadingCtx.clearRect(0, 0, fadingCtx.canvas.width, fadingCtx.canvas.height);
+    clearCanvas(fadingCtx);
     for (const action of history.value) {
       if (action.tool === "fading" || action.tool === "eraser") {
         drawAction(fadingCtx, action);
@@ -803,12 +838,7 @@ export function useDrawing(
       previewDirty = false;
       return;
     }
-    previewCtx.clearRect(
-      0,
-      0,
-      previewCtx.canvas.width,
-      previewCtx.canvas.height,
-    );
+    clearCanvas(previewCtx);
     if (currentAction) {
       drawAction(previewCtx, currentAction);
       if (currentAction.tool === "pen") {
@@ -829,11 +859,15 @@ export function useDrawing(
       }
     } else if (currentAction?.tool === "eraser" && historyCtx) {
       // 橡皮增量擦除：只把新增点段 destination-out 追加到历史层，
-      // 替代每帧"清层 + 整层重画"（长笔画拖动 O(n²) → O(n)）
+      // 替代每帧"清层 + 整层重画"（长笔画拖动 O(n²) → O(n)）。
+      // 渐隐层同步应用（审查 A09）：正在擦除渐隐笔画时两层都要实时生效
       const pts = currentAction.points;
       if (pts.length > 1 && pts.length > eraserAppliedPoints) {
         const from = Math.max(0, eraserAppliedPoints - 1);
         applyEraser(historyCtx, pts.slice(from), currentAction.lineWidth);
+        if (fadingCtx) {
+          applyEraser(fadingCtx, pts.slice(from), currentAction.lineWidth);
+        }
         eraserAppliedPoints = pts.length;
       }
     }
@@ -874,44 +908,61 @@ export function useDrawing(
    */
   function fadeTick() {
     const expired = new Set<DrawAction>();
-    let hasFading = false;
     for (const a of history.value) {
-      if (a.tool === "fading") {
-        hasFading = true;
-        if (isExpired(a)) {
-          expired.add(a);
-        }
+      if (a.tool === "fading" && isExpired(a)) {
+        expired.add(a);
       }
     }
     // 已撤销/已重做栈中的渐隐笔画同样参与过期判定
     for (const stack of [undoStack.value, redoStack.value]) {
       for (const entry of stack) {
         for (const a of entry.actions) {
-          if (a.tool === "fading") {
-            hasFading = true;
-            if (isExpired(a)) {
-              expired.add(a);
-            }
+          if (a.tool === "fading" && isExpired(a)) {
+            expired.add(a);
           }
         }
       }
     }
-    if (expired.size > 0) {
+    const pruned = expired.size > 0;
+    if (pruned) {
       history.value = history.value.filter((a) => !expired.has(a));
-      const keep = (entry: UndoEntry) =>
-        entry.actions.some((a) => !expired.has(a));
-      undoStack.value = undoStack.value.filter(keep);
-      redoStack.value = redoStack.value.filter(keep);
+      // 混合条目就地剔除过期动作（审查 A10）：此前只按"条目是否还有
+      // 存活动作"决定去留，条目内的过期引用被保留，hasFading 永远为真，
+      // 定时器与每 250ms 的重绘永不停止（普通笔画 + 渐隐笔一起清屏后
+      // 常驻空转）。条目剔空才丢弃。
+      const pruneEntry = (entry: UndoEntry) => {
+        entry.actions = entry.actions.filter((a) => !expired.has(a));
+        return entry.actions.length > 0;
+      };
+      undoStack.value = undoStack.value.filter(pruneEntry);
+      redoStack.value = redoStack.value.filter(pruneEntry);
       // 渐隐标注被清除 → 合成底图里的标注层需同步重建
       blurCompositeDirty = true;
+      fadingDirty = true;
     }
-    if (hasFading) {
+    // 清理后统计"存活渐隐"：无存活动作 → 停止轮询（空闲零消耗）
+    const hasLiveFading = (() => {
+      for (const a of history.value) {
+        if (a.tool === "fading" && !isExpired(a)) return true;
+      }
+      for (const stack of [undoStack.value, redoStack.value]) {
+        for (const entry of stack) {
+          if (entry.actions.some((a) => a.tool === "fading" && !isExpired(a))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    })();
+    if (hasLiveFading) {
       // 周期重绘呈现渐隐动画（透明度随时间线性下降）：
       // 只重绘渐隐层，历史层不含渐隐笔画，无需全量重放
       fadingDirty = true;
       scheduleRender();
     } else {
       stopFadeTimer();
+      // 本轮刚清掉最后一批过期笔画：补一次渲染把渐隐层擦净
+      if (pruned) scheduleRender();
     }
   }
 
@@ -1045,9 +1096,14 @@ export function useDrawing(
     }
     history.value.push(currentAction);
     undoStack.value.push({ type: "add", actions: [currentAction] });
+    // 渐隐层提交：历史层不含渐隐笔画，无需全量重放；
+    // 橡皮提交后重放渐隐层（把刚才实时擦过的渐隐层恢复为干净的
+    // "已提交状态重放"，与后续全量重绘逐像素一致，审查 A09）
     if (currentAction.tool === "fading") {
       ensureFadeTimer();
-      // 渐隐层提交：历史层不含渐隐笔画，无需全量重放
+      fadingDirty = true;
+    } else if (currentAction.tool === "eraser") {
+      historyDirty = true;
       fadingDirty = true;
     } else {
       historyDirty = true;
@@ -1060,7 +1116,6 @@ export function useDrawing(
     // 新提交的标注（非马赛克）会进入合成底图 → 置脏重建
     blurCompositeDirty = true;
     previewDirty = true;
-    historyDirty = true;
     scheduleRender();
   }
 
@@ -1143,6 +1198,7 @@ export function useDrawing(
     blurBase = null;
     blurBaseColor = null;
     blurComposite = null;
+    blurAnnotationLayer = null;
     blurCompositeDirty = true;
     stopFadeTimer();
     resetPreviewProgress();
@@ -1153,9 +1209,25 @@ export function useDrawing(
   }
 
   /**
+   * 会话级清理（保留笔迹，收官审查 FE-1）：preserveDrawings 开启时跨会话
+   * 保留标注历史，但马赛克底图/合成底图必须作废——新会话的马赛克要打码
+   * 当前屏幕，不得采样上一会话的过期桌面截屏。不动笔迹历史。
+   */
+  function resetSessionKeepDrawings() {
+    blurBase = null;
+    blurBaseColor = null;
+    blurComposite = null;
+    blurAnnotationLayer = null;
+    blurCompositeDirty = true;
+    scheduleRender();
+  }
+
+  /**
    * 把已提交笔画重绘到外部 canvas（截图导出用）。
    * 调用方负责设置 target 尺寸/变换；本函数以 CSS 像素坐标绘制。
    * base 传入时马赛克底图临时指向它（导出用新截屏做马赛克源），渲染后恢复。
+   * actions 传入冻结快照（审查 A02）：导出渲染不再读活 history——
+   * await 期间提交/清屏的笔画不影响本次导出内容。
    */
   function renderTo(
     target: HTMLCanvasElement | null,
@@ -1163,6 +1235,7 @@ export function useDrawing(
     cssH: number,
     scale: number,
     base?: CanvasImageSource | null,
+    actions?: DrawAction[],
   ) {
     if (!target) return;
     target.width = Math.floor(cssW * scale);
@@ -1180,10 +1253,10 @@ export function useDrawing(
         blurBase = base;
         blurBaseColor = null;
       }
-      // 重建马赛克合成底图，保证导出图里 blur 动作采样到最新画面
+      // 重建马赛克合成底图，保证导出图里 blur 动作采样到快照时刻的画面
       blurCompositeDirty = true;
-      ensureBlurComposite();
-      for (const action of history.value) {
+      ensureBlurComposite(actions);
+      for (const action of actions ?? history.value) {
         drawAction(ctx, action);
       }
     } finally {
@@ -1192,6 +1265,11 @@ export function useDrawing(
       blurBaseColor = prevColor;
       blurCompositeDirty = true;
     }
+  }
+
+  /** 冻结已提交动作序列（导出/复制前调用，审查 A02：await 后不再读活 history） */
+  function snapshotActions(): DrawAction[] {
+    return [...history.value];
   }
 
   /** 设置马赛克底图（屏幕截屏）；null 表示清除 */
@@ -1220,10 +1298,11 @@ export function useDrawing(
       rafId = null;
     }
     stopFadeTimer();
-    // 模块级马赛克底图/合成图随实例销毁清空，避免跨实例残留
+    // 模块级马赛克底图/合成图/标注层随实例销毁清空，避免跨实例残留
     blurBase = null;
     blurBaseColor = null;
     blurComposite = null;
+    blurAnnotationLayer = null;
     blurCompositeDirty = true;
   }
 
@@ -1246,7 +1325,9 @@ export function useDrawing(
     redo,
     clearAll,
     hardReset,
+    resetSessionKeepDrawings,
     renderTo,
+    snapshotActions,
     setBlurBase,
     setBlurBaseColor,
     hasBlurBase,
