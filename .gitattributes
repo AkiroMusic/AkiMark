@@ -1,0 +1,12 @@
+# Normalize all text files: LF in the repo and on checkout.
+# eol=lf overrides core.autocrlf=true on Windows runners, keeping
+# prettier's default endOfLine=lf valid on every platform.
+* text=auto eol=lf
+
+# Binary assets - never convert line endings.
+*.png binary
+*.ico binary
+*.icns binary
+*.exe binary
+*.woff binary
+*.woff2 binary
